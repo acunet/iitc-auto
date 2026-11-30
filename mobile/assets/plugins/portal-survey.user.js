@@ -1,0 +1,629 @@
+// ==UserScript==
+// @id             iitc-plugin-portal-survey
+// @name           IITC plugin: Portal Survey
+// @category       Misc
+// @version        0.2.0
+// @namespace      https://github.com/acunet/iitc-plugins-enl
+// @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
+// @match          https://intel.ingress.com/*
+// @match          https://intel-x.ingress.com/*
+// @grant          none
+// ==/UserScript==
+
+// Portal Survey - a local portal database for planning, not a map cache.
+//
+// Why local-only: intel has no "list all portals in an area" call, and this fork does not add requests
+// to intel.ingress.com. The only source is the map data a session has already fetched, so the survey is
+// a record of what this browser has seen - one pan at a time - kept across reloads in localStorage.
+//
+// shortcut: a portal's level is -1 until the view was zoomed in close enough for intel to send
+// resonator data (low zoom returns link/field placeholders with team+coords only). Zoom in once per
+// area; upgrade to a server-side join if a whole-region survey without panning is ever needed.
+
+function wrapper(plugin_info) {
+  if (typeof window.plugin !== 'function') window.plugin = function () {};
+  var thisPlugin = (window.plugin.portalSurvey = function () {});
+
+  var VERSION = '0.2.0';
+  var LS_KEY = 'plugin-portal-survey-store';
+  var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
+  var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
+  var OWN_TEAM = 2; // ENL
+  var TEAM_NAMES = { '-1': '?', 0: 'NEU', 1: 'RES', 2: 'ENL', 3: 'MAC' };
+
+  // Server settings are their own key: the survey data is big and a settings write must never rewrite it.
+  var LS_CFG = 'plugin-portal-survey-settings';
+  var DEFAULTS = { apiBase: '', token: '' };
+
+  // guid -> { guid, t (title), lat, lng, lv (-1 = not surveyed yet), team, hp, res, lk (links), seen }
+  var store = { v: 1, portals: {} };
+  var cfg = { apiBase: '', token: '' };
+  var lastSave = 0;
+  var started = false;
+
+  var stats = { total: 0, saved: 0, lastSaved: 0, lastError: '', uploaded: 0, uploadRejected: 0, uploadSkipped: 0 };
+
+  function now() {
+    return Date.now();
+  }
+
+  function load() {
+    try {
+      var raw = window.localStorage.getItem(LS_KEY);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.portals) store = parsed;
+    } catch (e) {
+      stats.lastError = 'load: ' + ((e && e.message) || e);
+      console.warn('portal-survey: ' + stats.lastError);
+    }
+  }
+
+  function save() {
+    try {
+      window.localStorage.setItem(LS_KEY, JSON.stringify(store));
+      lastSave = now();
+      stats.saved = Object.keys(store.portals).length;
+      stats.lastSaved = lastSave;
+      stats.lastError = '';
+    } catch (e) {
+      // A long survey can hit the quota. Keep what is in memory and say so: a silent failure here
+      // reads as "the survey is empty again" on the next reload.
+      stats.lastError = 'save failed (storage full?): ' + ((e && e.message) || e);
+      console.warn('portal-survey: ' + stats.lastError);
+    }
+  }
+
+  function saveSoon() {
+    if (now() - lastSave > SAVE_EVERY_MS) save();
+  }
+
+  function linkCounts() {
+    var counts = {};
+    var links = window.links || {};
+    for (var guid in links) {
+      var d = links[guid] && links[guid].options && links[guid].options.data;
+      if (!d) continue;
+      if (d.oGuid) counts[d.oGuid] = (counts[d.oGuid] || 0) + 1;
+      if (d.dGuid) counts[d.dGuid] = (counts[d.dGuid] || 0) + 1;
+    }
+    return counts;
+  }
+
+  // Reads window.portals, i.e. exactly the data this session already paid for. Two rules matter:
+  // a placeholder (no level) must never overwrite a level that was surveyed for real, and a neutral
+  // portal has level 0 with no resonators - that is data, not a placeholder.
+  function record() {
+    var portals = window.portals || {};
+    var counts = linkCounts();
+    var t = now();
+
+    for (var guid in portals) {
+      var portal = portals[guid];
+      var d = portal && portal.options && portal.options.data;
+      if (!d || d.latE6 === undefined || d.lngE6 === undefined) continue;
+
+      var prev = store.portals[guid];
+      var lv = d.level === undefined ? -1 : d.level;
+      var team = d.team !== undefined ? d.team : portal.options.team;
+
+      if (prev && lv < 0 && prev.lv >= 0) lv = prev.lv; // keep the surveyed level, refresh the rest
+
+      store.portals[guid] = {
+        guid: guid,
+        t: d.title || (prev ? prev.t : ''),
+        lat: d.latE6 / 1e6,
+        lng: d.lngE6 / 1e6,
+        lv: lv,
+        team: team,
+        hp: d.health === undefined ? (prev ? prev.hp : -1) : d.health,
+        res: d.resCount === undefined ? (prev ? prev.res : 0) : d.resCount,
+        lk: counts[guid] || 0,
+        seen: t,
+      };
+    }
+
+    stats.total = Object.keys(store.portals).length;
+    saveSoon();
+  }
+
+  function teamFilterMatch(team, faction) {
+    if (!faction || faction === 'all') return true;
+    if (faction === 'enemy') return team === 1 || team === 3; // RES + Machina: anything that is not ours
+    return team === Number(faction);
+  }
+
+  function parseRadius(text) {
+    var m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$/.exec(text || '');
+    if (!m) return null;
+    return { lat: Number(m[1]), lng: Number(m[2]), km: Number(m[3]) };
+  }
+
+  function distanceKm(a, b) {
+    var R = 6371;
+    var dLat = ((b.lat - a.lat) * Math.PI) / 180;
+    var dLng = ((b.lng - a.lng) * Math.PI) / 180;
+    var s =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.sqrt(s));
+  }
+
+  function filterRows(cfg) {
+    var f = cfg || {};
+    var minLevel = f.minLevel === '' || f.minLevel === undefined ? -1 : Number(f.minLevel);
+    var radius = parseRadius(f.radius);
+    var rows = [];
+
+    for (var guid in store.portals) {
+      var p = store.portals[guid];
+      if (p.lv < minLevel) continue;
+      if (!teamFilterMatch(p.team, f.faction)) continue;
+      if (radius && distanceKm(radius, p) > radius.km) continue;
+      rows.push(p);
+    }
+
+    rows.sort(function (a, b) {
+      return b.lv - a.lv || b.lk - a.lk || b.seen - a.seen;
+    });
+    return rows;
+  }
+
+  function ago(ms) {
+    if (!ms) return 'never';
+    var s = Math.round((now() - ms) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + 'm';
+    if (s < 86400) return Math.round(s / 3600) + 'h';
+    return Math.round(s / 86400) + 'd';
+  }
+
+  function csv(rows) {
+    var head = 'guid,title,level,team,health,resonators,links,lat,lng,last_seen';
+    var out = [head];
+    for (var i = 0; i < rows.length; i++) {
+      var p = rows[i];
+      out.push(
+        [
+          p.guid,
+          '"' + String(p.t || '').replace(/"/g, '""') + '"',
+          p.lv,
+          TEAM_NAMES[p.team] || p.team,
+          p.hp,
+          p.res,
+          p.lk,
+          p.lat.toFixed(6),
+          p.lng.toFixed(6),
+          new Date(p.seen).toISOString(),
+        ].join(',')
+      );
+    }
+    return out.join('\n');
+  }
+
+  function pasteList(rows) {
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var p = rows[i];
+      out.push(
+        [
+          p.t || '(no name)',
+          p.lv < 0 ? 'L?' : 'L' + p.lv,
+          TEAM_NAMES[p.team] || p.team,
+          'res ' + p.res,
+          'links ' + p.lk,
+          p.hp < 0 ? 'hp ?' : p.hp + '%',
+          ago(p.seen),
+          p.lat.toFixed(5) + ',' + p.lng.toFixed(5),
+        ].join(' | ')
+      );
+    }
+    return out.length + ' portal(s)\n' + out.join('\n');
+  }
+
+  function summary() {
+    var l8 = { enl: 0, res: 0, other: 0 };
+    var unknown = 0;
+    var anchors = 0;
+    for (var guid in store.portals) {
+      var p = store.portals[guid];
+      if (p.lv < 0) unknown++;
+      if (p.lv === 8) {
+        if (p.team === 2) l8.enl++;
+        else if (p.team === 1) l8.res++;
+        else l8.other++;
+      }
+      if (p.lv === 8 && p.lk >= 3) anchors++;
+    }
+    return { total: Object.keys(store.portals).length, l8: l8, unknown: unknown, anchors: anchors };
+  }
+
+  function readFilters() {
+    var min = document.getElementById('ps-min');
+    var faction = document.getElementById('ps-faction');
+    var radius = document.getElementById('ps-radius');
+    return {
+      minLevel: min ? min.value : '',
+      faction: faction ? faction.value : 'all',
+      radius: radius ? radius.value : '',
+    };
+  }
+
+  function tableHtml(rows) {
+    var shown = rows.slice(0, 200);
+    var html = ['<table style="font-size:12px;border-collapse:collapse;width:100%">'];
+    html.push(
+      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th>Seen</th></tr>'
+    );
+    for (var i = 0; i < shown.length; i++) {
+      var p = shown[i];
+      html.push(
+        '<tr><td style="text-align:left">' +
+          escapeHtml(p.t || '(no name)') +
+          '</td><td style="text-align:center">' +
+          (p.lv < 0 ? '?' : p.lv) +
+          '</td><td style="text-align:center">' +
+          (TEAM_NAMES[p.team] || p.team) +
+          '</td><td style="text-align:center">' +
+          (p.hp < 0 ? '?' : p.hp + '%') +
+          '</td><td style="text-align:center">' +
+          p.res +
+          '</td><td style="text-align:center">' +
+          p.lk +
+          '</td><td style="text-align:center">' +
+          ago(p.seen) +
+          '</td></tr>'
+      );
+    }
+    html.push('</table>');
+    if (rows.length > shown.length) html.push('<p>' + (rows.length - shown.length) + ' more in the export</p>');
+    return html.join('');
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function paint() {
+    var rows = filterRows(readFilters());
+    var s = summary();
+    var status = document.getElementById('ps-status');
+    if (status) {
+      status.innerHTML =
+        'Stored: <b>' +
+        s.total +
+        '</b> portal(s) &middot; L8 ENL <b>' +
+        s.l8.enl +
+        '</b> / L8 RES <b>' +
+        s.l8.res +
+        '</b> &middot; L8 anchors (3+ links) <b>' +
+        s.anchors +
+        '</b> &middot; no level yet: <b>' +
+        s.unknown +
+        '</b>' +
+        (stats.lastError ? '<br><span style="color:#c00">' + escapeHtml(stats.lastError) + '</span>' : '');
+    }
+    var out = document.getElementById('ps-out');
+    if (out) out.innerHTML = '<p>' + rows.length + ' match(es)</p>' + tableHtml(rows);
+    return rows;
+  }
+
+  function exportCsv() {
+    var rows = paint();
+    var text = csv(rows);
+    if (typeof window.saveFile === 'function') {
+      window.saveFile(text, 'portal-survey.csv', 'text/csv');
+    } else {
+      copyText(text);
+    }
+    return rows.length;
+  }
+
+  function copyText(text) {
+    if (window.navigator && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () {
+        copyFallback(text);
+      });
+      return true;
+    }
+    return copyFallback(text);
+  }
+
+  function copyFallback(text) {
+    try {
+      var area = document.createElement('textarea');
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      document.body.removeChild(area);
+      return true;
+    } catch (e) {
+      stats.lastError = 'copy failed: ' + ((e && e.message) || e);
+      return false;
+    }
+  }
+
+  function copyList() {
+    var rows = paint();
+    copyText(pasteList(rows));
+    return rows.length;
+  }
+
+  function wipe() {
+    if (window.confirm && !window.confirm('Delete every surveyed portal from this browser?')) return false;
+    store = { v: 1, portals: {} };
+    save();
+    paint();
+    return true;
+  }
+
+  function loadCfg() {
+    try {
+      var raw = window.localStorage.getItem(LS_CFG);
+      if (raw) cfg = Object.assign({}, DEFAULTS, JSON.parse(raw));
+    } catch (e) {
+      cfg = { apiBase: '', token: '' }; // an unreadable config means "not configured", never "send anyway"
+    }
+  }
+
+  function saveCfg() {
+    try {
+      window.localStorage.setItem(LS_CFG, JSON.stringify(cfg));
+    } catch (e) {
+      stats.lastError = 'settings not saved: ' + ((e && e.message) || e);
+    }
+  }
+
+  function readConfig() {
+    var base = document.getElementById('ps-api');
+    var token = document.getElementById('ps-token');
+    if (base && base.value !== undefined) cfg.apiBase = String(base.value).trim();
+    if (token && token.value !== undefined) cfg.token = String(token.value).trim();
+    saveCfg();
+    return cfg;
+  }
+
+  function flash(text) {
+    stats.lastUploadResult = text;
+    var el = document.getElementById('ps-upload-status');
+    if (el) el.textContent = text;
+    return text;
+  }
+
+  // Wire shape of one row: the server's field names, not the plugin's short ones.
+  function toWire(p) {
+    return {
+      guid: p.guid,
+      portal_name: p.t || null,
+      level: p.lv,
+      team: p.team,
+      health: p.hp < 0 ? null : p.hp,
+      resonators: p.res,
+      links: p.lk,
+      lat: p.lat,
+      lng: p.lng,
+      seen_at: new Date(p.seen).toISOString(),
+    };
+  }
+
+  function postSnapshot(body) {
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 30000) : 0; // a stuck POST must not hang the dialog
+    var url = cfg.apiBase.replace(/\/+$/, '') + '/v1/survey/batch';
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ops-token': cfg.token },
+      body: JSON.stringify(body),
+      signal: ctl ? ctl.signal : undefined,
+    }).then(
+      function (res) {
+        if (timer) clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
+      function (err) {
+        if (timer) clearTimeout(timer);
+        throw err;
+      }
+    );
+  }
+
+  // Manual upload: one press, no timer, no hook. Chunked because a surveyed town is a few thousand
+  // rows and one giant body is a timeout waiting to happen. Uploads the whole store, not the filtered
+  // view - the filters are for reading, and the server answers "who is L8 here" better than you do.
+  function upload() {
+    readConfig();
+    if (!/^https?:\/\//.test(cfg.apiBase) || !cfg.token) {
+      flash('Set the relay endpoint and token first. Nothing is sent until both are filled.');
+      return Promise.resolve(false);
+    }
+    var all = [];
+    for (var guid in store.portals) all.push(store.portals[guid]);
+    if (!all.length) {
+      flash('Nothing surveyed yet.');
+      return Promise.resolve(false);
+    }
+
+    var chunkSize = 500;
+    var received = 0;
+    var stored = 0;
+    var pos = 0;
+    var self = thisPlugin;
+
+    function step() {
+      if (pos >= all.length) {
+        stats.uploaded = stored;
+        stats.uploadRejected = received - stored;
+        var msg =
+          received +
+          ' row(s) sent, ' +
+          stored +
+          ' stored' +
+          (received > stored ? ', ' + (received - stored) + ' already newer on the server' : '');
+        flash(msg);
+        console.log('portal-survey: upload done - ' + msg);
+        if (self.state) stats.total = all.length;
+        return Promise.resolve(true);
+      }
+      var slice = all.slice(pos, pos + chunkSize).map(toWire);
+      pos += chunkSize;
+      return postSnapshot({ portals: slice }).then(function (body) {
+        received += body.received || 0;
+        stored += body.stored || 0;
+        flash('Uploading... ' + Math.min(pos, all.length) + '/' + all.length);
+        return step();
+      });
+    }
+
+    flash('Uploading ' + all.length + ' row(s)...');
+    return step().catch(function (e) {
+      flash('Upload failed: ' + ((e && e.message) || e) + ' (nothing was deleted; press again to retry)');
+      console.warn('portal-survey: upload failed - ' + ((e && e.message) || e));
+      return false;
+    });
+  }
+
+  function closePluginDialogs() {
+    if (typeof $ !== 'function') return;
+    var open = $('.ui-dialog-content');
+    if (!open || !open.length) return;
+    open.each(function () {
+      if ($(this).data('ui-dialog')) $(this).dialog('close');
+    });
+  }
+
+  function openConfig() {
+    var zoom = window.map && window.map.getZoom ? window.map.getZoom() : MIN_ZOOM_HINT;
+    var html =
+      '<div style="display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:13px">' +
+      '<label for="ps-min">Min level</label><input id="ps-min" type="number" min="0" max="8" value="8" style="width:70px">' +
+      '<label for="ps-faction">Faction</label><select id="ps-faction">' +
+      '<option value="enemy">enemy (RES/MAC)</option><option value="all">all</option>' +
+      '<option value="2">ENL</option><option value="1">RES</option></select>' +
+      '<label for="ps-radius">Near (lat,lng,km)</label><input id="ps-radius" placeholder="-8.65,115.21,5" style="width:150px">' +
+      '</div>' +
+      '<div style="display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:13px;margin-top:10px;border-top:1px solid #ccc;padding-top:8px">' +
+      '<label for="ps-api">Relay endpoint</label><input id="ps-api" placeholder="https://ops.example.com" style="width:220px" value="' +
+      escapeHtml(cfg.apiBase || '') +
+      '">' +
+      '<label for="ps-token">Upload token</label><input id="ps-token" type="password" placeholder="enl_..." style="width:220px" value="' +
+      escapeHtml(cfg.token || '') +
+      '">' +
+      '</div>' +
+      '<p id="ps-upload-status" style="font-size:12px;margin:6px 0"></p>' +
+      '<p style="font-size:12px;opacity:.7;margin:8px 0 4px">Zoom is ' +
+      zoom +
+      '; below ' +
+      MIN_ZOOM_HINT +
+      ' intel sends no portal levels, so pan a surveyed area again zoomed in to fill them.</p>' +
+      '<p id="ps-status" style="margin:6px 0;font-size:13px"></p>' +
+      '<div id="ps-out" style="max-height:300px;overflow:auto;border-top:1px solid #ccc;padding-top:4px"></div>';
+
+    window.dialog({
+      title: 'Portal Survey v' + VERSION,
+      html: html,
+      width: 'auto',
+      buttons: {
+        'Apply\nfilters': function () {
+          paint();
+        },
+        'Export\nCSV': function () {
+          exportCsv();
+        },
+        'Copy\nlist': function () {
+          copyList();
+        },
+        'Upload\nto relay': function () {
+          upload();
+        },
+        Wipe: function () {
+          wipe();
+        },
+        Close: function () {
+          if (typeof $ === 'function') $(this).closest('.ui-dialog').dialog('close');
+        },
+      },
+    });
+    paint();
+  }
+
+  thisPlugin.setup = function () {
+    if (started) return;
+    started = true;
+    load();
+    loadCfg();
+
+    if (window.IITC && IITC.toolbox) {
+      IITC.toolbox.addButton({
+        label: 'Survey',
+        title: 'Portal Survey: index the portals your map has shown you',
+        action: openConfig,
+      });
+    }
+
+    // Mobile: no toolbox, and a custom drawer pane has no view of its own - open the dialog, then hand
+    // the screen back to the map.
+    if (window.IS_DEVICE_MOBILE && window.app && typeof window.app.addPane === 'function') {
+      try {
+        window.app.addPane('portal-survey', 'Portal Survey (settings)', 'layers');
+        window.addHook('paneChanged', function (id) {
+          if (id !== 'portal-survey') return;
+          try {
+            closePluginDialogs();
+            openConfig();
+          } catch (e) {
+            stats.lastError = 'config dialog: ' + ((e && e.message) || e);
+            console.warn('portal-survey: ' + stats.lastError);
+          }
+          setTimeout(function () {
+            if (window.show) window.show('map');
+          }, 60);
+        });
+      } catch (e) {
+        console.warn('portal-survey: pane registration failed - ' + ((e && e.message) || e));
+      }
+    }
+
+    window.addHook('mapDataRefreshEnd', record);
+    window.addHook('mapDataEntityInject', function () {
+      // cached portals are injected before rendering; nothing to do but keep the count honest
+      stats.total = Object.keys(store.portals).length;
+    });
+    // capture whatever is already on the map at load, so a reload does not need a pan to start
+    record();
+
+    thisPlugin.state = function () {
+      return { store: store, stats: stats, cfg: cfg, filters: readFilters };
+    };
+    thisPlugin.record = record;
+    thisPlugin.filterRows = filterRows;
+    thisPlugin.csv = csv;
+    thisPlugin.pasteList = pasteList;
+    thisPlugin.summary = summary;
+    thisPlugin.wipe = wipe;
+    thisPlugin.save = save;
+    thisPlugin.load = load;
+    thisPlugin.ago = ago;
+    thisPlugin.upload = upload;
+    thisPlugin.toWire = toWire;
+    thisPlugin.readConfig = readConfig;
+    thisPlugin.postSnapshot = postSnapshot;
+    console.log('portal-survey: ready (v' + VERSION + ')');
+  };
+
+  var setup = thisPlugin.setup;
+  setup.info = plugin_info;
+  if (!window.bootPlugins) window.bootPlugins = [];
+  window.bootPlugins.push(setup);
+  if (window.iitcLoaded) setup();
+}
+
+// bootstrap: inject the wrapper into the page context (standard IITC plugin pattern)
+var script = document.createElement('script');
+var info = {};
+if (typeof GM_info !== 'undefined' && GM_info && GM_info.script) {
+  info.script = { version: GM_info.script.version, name: GM_info.script.name, description: GM_info.script.description };
+}
+script.appendChild(document.createTextNode('(' + wrapper + ')(' + JSON.stringify(info) + ');'));
+(document.body || document.head || document.documentElement).appendChild(script);
