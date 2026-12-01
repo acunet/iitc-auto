@@ -154,11 +154,6 @@ function wrapper(plugin_info) {
   // drawn hollow. Team id in the survey table: 0 none, 1 RES, 2 ENL, 3 machina.
   var SURVEY_TEAMS = { 0: '#9e9e9e', 1: '#2196f3', 2: '#4caf50', 3: '#ff5c5c' };
 
-  function surveyLabel(row) {
-    var lv = Number(row.level);
-    return (lv >= 0 ? 'L' + lv : 'L?') + (String(row.team) === '2' ? '' : '');
-  }
-
   function surveyStyle(row, cfg) {
     // a timestamp slightly ahead of the server is normal (clock drift); a real future date is not, and
     // it must not make a row look "infinitely fresh", so the age is compared on its absolute value
