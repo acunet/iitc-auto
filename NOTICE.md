@@ -38,9 +38,14 @@ ordinary IITC use):
   bots, no automated gameplay actions, no map movement on the user's behalf.
 - It does **not falsify the device location**, and it does not use the Ingress client or backend in
   any way the stock IITC Mobile app does not already use.
-- Portal data is handled **in memory on the user's own phone**. Nothing is uploaded, there is no
-  telemetry or analytics, and this project collects, publishes or redistributes **no portal
-  database and no game asset**.
+- The app itself keeps portal data **in memory on the user's own phone**: it uploads nothing, and
+  there is no telemetry or analytics. **Except one optional, separate plugin** (`portal-survey`, off by
+  default, with its own empty credentials): if the operator fills in their own ops endpoint and
+  presses **Upload to relay** by hand, a snapshot of the portals that were on their screen is stored on
+  **their team's own server** (`iitc-ops-server`). Nothing is uploaded automatically, on a timer or in
+  the background, no crawler is involved, and this project publishes or redistributes **no portal
+  database and no game asset** — the snapshot stays inside one team's private box. Treat that button as
+  the ToS-risk action it is: it moves game data off the phone, and it is the operator's decision.
 
 **The honest risk statement** (do not skip this part):
 

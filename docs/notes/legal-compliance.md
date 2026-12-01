@@ -39,7 +39,7 @@ and keeps its own notices — unchanged from upstream.
 | Scraping / automated access / rate-limit abuse | The bridge adds **zero** new requests: it forwards data IITC already fetched for the visible viewport, ≥15 s apart, ≤300 portals, only on change. No scraping, no bots, no automation of gameplay. |
 | Location falsification | Not used. The car screen uses the vehicle's real GPS, and only for map centring / distance. |
 | Commercial use of the Services | Project stays non-commercial: no price, no ads, no hosted service; recommendation for forks spelled out in `NOTICE.md` §2. |
-| Redistributing Niantic's data or assets | None: no portal database, no tiles, no game assets are collected or published; data stays in phone memory. |
+| Redistributing Niantic's data or assets | None: no portal database, no tiles, no game assets are collected or published by this project; data stays in phone memory. **One documented exception:** the optional `portal-survey` plugin's manual **Upload to relay** button puts a snapshot of the portals on that operator's screen into *their own* `iitc-ops-server`. It is off by default, has empty credentials until the operator fills them, never fires on a timer, and the snapshot is not published — see `NOTICE.md` §2. |
 
 ## 4. Google / Android Auto terms
 

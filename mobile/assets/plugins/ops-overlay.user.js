@@ -2,7 +2,7 @@
 // @id             iitc-plugin-ops-overlay
 // @name           IITC plugin: Ops Overlay
 // @category       Misc
-// @version        0.4.0
+// @version        0.5.0
 // @namespace      https://github.com/acunet/iitc-plugins-enl
 // @description    Draw what the ops backend knows onto the map: where the threat faction's XMP attacks reach, battle-beacon countdowns, and portals with recent tandem (bag-account) patterns.
 // @match          https://intel.ingress.com/*
@@ -18,7 +18,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.opsOverlay = function () {});
 
-  var VERSION = '0.4.0';
+  var VERSION = '0.5.0';
   var LS_KEY = 'plugin-ops-overlay-settings';
   var LAYER_NAME = 'Ops Overlay';
   var started = false;
@@ -41,6 +41,11 @@ function wrapper(plugin_info) {
     reachMeters: 168, // L8 XMP reach; every circle in that layer is this number plus the patch spread
     showReach: true, // the dotted ring one more reach out: a portal outside it was out of range
     agents: '', // comma-separated allow-list; empty = every agent the relays ever saw
+    showSurvey: false, // surveyed portals from /v1/survey: who holds the L8 here, and how old that is
+    surveyMinLevel: 8, // the tactical question is "their L8"; 0 shows everything surveyed
+    surveyFaction: 'enemy', // enemy | enl | res | all — whose portals to draw
+    surveyEverySeconds: 180, // a survey snapshot moves in hours, not minutes: polling it like COMM wastes tokens
+    surveyMaxAgeHours: 72, // older rows are drawn hollow: a week-old L8 may already be gone
     targetColor: '#4fc3f7',
     beaconColor: '#ff5c5c',
     tandemColor: '#ffb020',
@@ -94,6 +99,24 @@ function wrapper(plugin_info) {
     ['both', 'both sides'],
   ];
 
+  var SURVEY_FACTIONS = [
+    ['enemy', 'theirs (RES/MAC)'],
+    ['all', 'everyone'],
+    ['enl', 'ENL'],
+    ['res', 'RES'],
+  ];
+
+  function surveyFactionOptions(current) {
+    var out = '';
+    for (var i = 0; i < SURVEY_FACTIONS.length; i++) {
+      out +=
+        '<option value="' + SURVEY_FACTIONS[i][0] + '"' +
+        (String(current) === SURVEY_FACTIONS[i][0] ? ' selected' : '') +
+        '>' + SURVEY_FACTIONS[i][1] + '</option>';
+    }
+    return out;
+  }
+
   function factionOptions(current) {
     var out = '';
     for (var i = 0; i < THREAT_FACTIONS.length; i++) {
@@ -126,6 +149,32 @@ function wrapper(plugin_info) {
     });
   }
 
+  // --------------------------------------------------------------------------- survey layer ---
+  // A surveyed portal is a statement about the past, so the marker says how old it is and a stale row is
+  // drawn hollow. Team id in the survey table: 0 none, 1 RES, 2 ENL, 3 machina.
+  var SURVEY_TEAMS = { 0: '#9e9e9e', 1: '#2196f3', 2: '#4caf50', 3: '#ff5c5c' };
+
+  function surveyLabel(row) {
+    var lv = Number(row.level);
+    return (lv >= 0 ? 'L' + lv : 'L?') + (String(row.team) === '2' ? '' : '');
+  }
+
+  function surveyStyle(row, cfg) {
+    // a timestamp slightly ahead of the server is normal (clock drift); a real future date is not, and
+    // it must not make a row look "infinitely fresh", so the age is compared on its absolute value
+    var ageHours = Math.abs(Number(row.age_seconds) || 0) / 3600;
+    var maxAge = Number(cfg.surveyMaxAgeHours || 72);
+    var stale = ageHours > maxAge;
+    return {
+      color: SURVEY_TEAMS[Number(row.team)] || '#9e9e9e',
+      stale: stale,
+      ageHours: ageHours,
+      // hollow when stale: the fill IS the "this is still true" signal, so its absence has to be visible
+      fill: !stale,
+      fillOpacity: stale ? 0.15 : 0.45,
+    };
+  }
+
   // ------------------------------------------------------------------------------- setup ---
 
   thisPlugin.setup = function () {
@@ -142,6 +191,15 @@ function wrapper(plugin_info) {
 
     var layer = L.layerGroup();
     window.layerChooser.addOverlay(layer, LAYER_NAME);
+
+    // Its own overlay: a survey is a static snapshot, so the user toggles it independently of the
+    // live COMM layers. Registered off, revealed after the first successful load.
+    var surveyLayer = L.layerGroup();
+    window.layerChooser.addOverlay(surveyLayer, 'Portal Survey (backend)', { default: false });
+    var surveyTimer = null;
+    var surveyLoaded = false;
+    var surveyDigest = '';
+    var lastSurveyBody = null;
 
     function send(path) {
       var headers = { 'X-Ops-Token': cfg.token };
@@ -354,6 +412,105 @@ function wrapper(plugin_info) {
       }
     }
 
+    // ------------------------------------------------------------- survey (own poll) ---
+    // The survey answers a different question from the COMM layers ("who holds the L8 here"), it moves
+    // in hours instead of minutes, and it must survive a map move without another request. Hence its
+    // own layer, its own two-minute poll, and a redraw from the cached body on mapDataRefreshEnd.
+    function renderSurvey(body) {
+      lastSurveyBody = body;
+      surveyLayer.clearLayers();
+      var rows = (body && body.portals) || [];
+      var nowMs = Date.now();
+      stats.survey = 0;
+      stats.surveyStale = 0;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        if (row.lat == null || row.lng == null) continue;
+        var style = surveyStyle(row, cfg);
+        var stale = style.stale;
+        if (stale) stats.surveyStale++;
+        L.circleMarker([row.lat, row.lng], {
+          radius: 4 + Math.max(0, Number(row.level) || 0) * 0.9,
+          color: style.color,
+          weight: stale ? 1 : 2,
+          opacity: stale ? 0.55 : 0.95,
+          fillColor: style.color,
+          fillOpacity: style.fillOpacity,
+          className: 'ops-survey-marker',
+        })
+          .addTo(surveyLayer)
+          .bindPopup(
+            popup([
+              row.portal_name || row.guid,
+              (Number(row.level) >= 0 ? 'L' + row.level : 'level not surveyed') + ' · ' +
+                ({ 0: 'neutral', 1: 'RES', 2: 'ENL', 3: 'MACHINA' }[Number(row.team)] || '?'),
+              'links ' + (row.links == null ? '?' : row.links) + (row.health == null ? '' : ' · hp ' + row.health + '%'),
+              'surveyed ' + ago(nowMs - Math.abs(Number(row.age_seconds) || 0) * 1000, nowMs) +
+                (stale ? ' — drawn hollow, may be gone' : ''),
+              row.uploaded_by ? 'by ' + row.uploaded_by : null,
+            ])
+          );
+        stats.survey++;
+      }
+      stats.surveyTotal = rows.length;
+      stats.surveyTruncated = !!(body && body.truncated);
+    }
+
+    function loadSurvey(force) {
+      if (surveyTimer) {
+        clearTimeout(surveyTimer);
+        surveyTimer = null;
+      }
+      var every = Math.max(30, Number(cfg.surveyEverySeconds) || 180) * 1000;
+      if (!cfg.enabled || !cfg.apiBase || !cfg.token || !cfg.showSurvey) {
+        surveyLayer.clearLayers();
+        lastSurveyBody = null;
+        stats.survey = 0;
+        surveyTimer = setTimeout(function () {
+          loadSurvey();
+        }, 5000); // waiting for config: retry slowly, never spin
+        return;
+      }
+      var bounds = window.map.getBounds();
+      var query =
+        '/v1/survey?south=' + bounds.getSouth().toFixed(6) +
+        '&west=' + bounds.getWest().toFixed(6) +
+        '&north=' + bounds.getNorth().toFixed(6) +
+        '&east=' + bounds.getEast().toFixed(6) +
+        '&min_level=' + encodeURIComponent(cfg.surveyMinLevel) +
+        '&faction=' + encodeURIComponent(cfg.surveyFaction || 'enemy') +
+        '&limit=2000';
+      stats.surveyFetches = (stats.surveyFetches || 0) + 1;
+      send(query)
+        .then(function (result) {
+          if (result.notModified) return;
+          var body = result.body;
+          var digest = JSON.stringify((body && body.portals) || []);
+          if (digest !== surveyDigest || force) {
+            renderSurvey(body);
+            surveyDigest = digest;
+          }
+          stats.lastSurveyError = '';
+          // A load that came back with nothing must not leave an empty overlay switched on and
+          // unexplained: only reveal the layer once there is something to see, and say so otherwise.
+          if (stats.survey > 0 && !surveyLoaded) {
+            surveyLoaded = true;
+            window.layerChooser.showLayer(surveyLayer, true);
+          } else if (stats.survey === 0 && surveyLoaded) {
+            stats.lastSurveyError = 'no surveyed portals in this view (survey an area first, then zoom here)';
+          }
+        })
+        .catch(function (err) {
+          stats.lastSurveyError = String((err && err.message) || err);
+          console.warn('ops-overlay: survey fetch failed — ' + stats.lastSurveyError);
+        })
+        .then(function () {
+          surveyTimer = setTimeout(function () {
+            loadSurvey();
+          }, every);
+        });
+    }
+
     function tick() {
       for (var i = 0; i < markers.length; i++) {
         var m = markers[i];
@@ -421,8 +578,11 @@ function wrapper(plugin_info) {
       // already have instead of spending another request
       if (lastBody) render(lastBody);
       else if (cfg.enabled && cfg.token) refresh();
+      // the survey is drawn from absolute coordinates, so a map move only needs a redraw, not a poll
+      if (lastSurveyBody) renderSurvey(lastSurveyBody);
     });
     refresh();
+    loadSurvey();
 
     // ------------------------------------------------------------------ UI ---
 
@@ -443,6 +603,14 @@ function wrapper(plugin_info) {
               : ''),
         ],
         ['Agents', cfg.agents ? cfg.agents : 'all (no filter)'],
+        [
+          'Survey',
+          !cfg.showSurvey
+            ? 'hidden'
+            : (stats.survey || 0) + ' circled (' + (stats.surveyStale || 0) + ' stale)' +
+              (stats.surveyTruncated ? ' · truncated: zoom in to see the rest' : '') +
+              (stats.lastSurveyError ? ' · ' + stats.lastSurveyError : ''),
+        ],
         [
           'Relays',
           stats.relaysSeen
@@ -499,6 +667,15 @@ function wrapper(plugin_info) {
         '" placeholder="Acunet, Foo — empty = every agent"><br>' +
         '<span style="opacity:.7">Filters activity dots, pressure cells and attack patches on the backend. ' +
         'Clear it to see the whole city again; naming one attacker turns the patches into that agent\'s footprint.</span></p>' +
+        '<p style="border-top:1px solid #666;padding-top:6px"><b>Survey layer</b><br>' +
+        '<label><input id="opl-survey" type="checkbox" ' + (cfg.showSurvey ? 'checked' : '') + '> draw surveyed portals</label></p>' +
+        '<p><b>Min level</b> <input id="opl-survmin" size="2" value="' + esc(cfg.surveyMinLevel) + '"> ' +
+        '<b>Whose</b> <select id="opl-survfac">' + surveyFactionOptions(cfg.surveyFaction) + '</select> ' +
+        '<b>Every s</b> <input id="opl-survevery" size="4" value="' + esc(cfg.surveyEverySeconds) + '"> ' +
+        '<b>Stale after h</b> <input id="opl-survage" size="3" value="' + esc(cfg.surveyMaxAgeHours) + '"><br>' +
+        '<span style="opacity:.7">Reads <code>/v1/survey</code> for the current view: a circle per surveyed portal, ' +
+        'coloured by faction and sized by level. A row older than the stale limit is drawn hollow and says so in ' +
+        'its popup — a week-old L8 may already be gone, so treat the outline as a lead, not a fact.</span></p>' +
         '<p style="opacity:.7">Read-only: this plugin draws backend intel, it never reports anything.</p>' +
         '</div>';
 
@@ -535,8 +712,16 @@ function wrapper(plugin_info) {
               cfg.reachMeters = Math.max(10, parseInt(get('opl-reachm'), 10) || 168);
               cfg.showBeacons = $('#opl-beacons', $d).prop('checked');
               cfg.showTandem = $('#opl-tandem', $d).prop('checked');
+              cfg.showSurvey = $('#opl-survey', $d).prop('checked');
+              cfg.surveyMinLevel = Math.min(8, Math.max(-1, parseInt(get('opl-survmin'), 10)));
+              if (isNaN(cfg.surveyMinLevel)) cfg.surveyMinLevel = 8;
+              cfg.surveyFaction = String(get('opl-survfac') || 'enemy');
+              cfg.surveyEverySeconds = Math.max(30, parseInt(get('opl-survevery'), 10) || 180);
+              cfg.surveyMaxAgeHours = Math.max(1, parseInt(get('opl-survage'), 10) || 72);
               window.localStorage.setItem(LS_KEY, JSON.stringify(cfg));
               refresh();
+              surveyDigest = ''; // re-render even if the payload is the same: the style settings changed
+              loadSurvey(true);
               $(this).dialog('close');
             },
           },
@@ -584,6 +769,9 @@ function wrapper(plugin_info) {
     thisPlugin.refresh = refresh;
     thisPlugin.render = render;
     thisPlugin.layer = layer;
+    thisPlugin.surveyLayer = surveyLayer;
+    thisPlugin.renderSurvey = renderSurvey;
+    thisPlugin.loadSurvey = loadSurvey;
     console.log('ops-overlay: ready (v' + VERSION + ')');
   };
 
