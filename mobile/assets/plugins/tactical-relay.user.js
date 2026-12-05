@@ -3,7 +3,7 @@
 // @name           IITC plugin: Tactical Relay
 // @category       Misc
 // @version        0.2.5
-// @namespace      https://github.com/acunet/iitc-plugins-enl
+// @namespace      https://tactical.kaumcyber.id/plugins/
 // @description    Relay COMM activity to an ops backend. Sends nothing until a token is set (dry-run by default).
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*

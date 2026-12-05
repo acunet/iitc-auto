@@ -3,7 +3,7 @@
 // @name           IITC plugin: Tactical Activity Tracker
 // @category       Misc
 // @version        0.5.0
-// @namespace      https://github.com/acunet/iitc-plugins-enl
+// @namespace      https://tactical.kaumcyber.id/plugins/
 // @description    Draw one agent's activity trail from the ops backend: every action the whole team's relays captured, not just what this phone happened to see.
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*
