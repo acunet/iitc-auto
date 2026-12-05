@@ -3,7 +3,7 @@
 // @name           IITC plugin: Telegram Ops Alerts
 // @category       Anomalies
 // @version        0.8.0
-// @namespace      https://github.com/acunet/iitc-telegram-alerts
+// @namespace      https://tactical.kaumcyber.id/plugins/
 // @description    Relay ops COMM events and checkpoint alarms to a Telegram bot. Sends nothing until credentials are set (dry-run by default).
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*
