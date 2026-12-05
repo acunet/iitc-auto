@@ -659,7 +659,7 @@ function wrapper(plugin_info) {
         'within reach of the agent, so a portal outside the dotted ring is out of range of every position the ' +
         'data saw them attack from. The window is what makes it readable: one hour is a few blobs, a week is a picture.</span></p>' +
         '<p><b>Only these agents</b><br><input id="opl-agents" style="width:100%" value="' + esc(cfg.agents || '') +
-        '" placeholder="Acunet, Foo — empty = every agent"><br>' +
+        '" placeholder="AgentOne, AgentTwo — empty = every agent"><br>' +
         '<span style="opacity:.7">Filters activity dots, pressure cells and attack patches on the backend. ' +
         'Clear it to see the whole city again; naming one attacker turns the patches into that agent\'s footprint.</span></p>' +
         '<p style="border-top:1px solid #666;padding-top:6px"><b>Survey layer</b><br>' +
