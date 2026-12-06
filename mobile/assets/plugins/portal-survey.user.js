@@ -3,7 +3,7 @@
 // @name           IITC plugin: Portal Survey
 // @category       Misc
 // @version        0.2.0
-// @namespace      https://github.com/acunet/iitc-plugins-enl
+// @namespace      https://tactical.kaumcyber.id/plugins/
 // @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*
@@ -507,7 +507,7 @@ function wrapper(plugin_info) {
       '<label for="ps-api">Relay endpoint</label><input id="ps-api" placeholder="https://ops.example.com" style="width:220px" value="' +
       escapeHtml(cfg.apiBase || '') +
       '">' +
-      '<label for="ps-token">Upload token</label><input id="ps-token" type="password" placeholder="enl_..." style="width:220px" value="' +
+      '<label for="ps-token">Upload token</label><input id="ps-token" type="password" placeholder="ops token" style="width:220px" value="' +
       escapeHtml(cfg.token || '') +
       '">' +
       '</div>' +
