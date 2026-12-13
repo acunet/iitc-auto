@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.2.0
+// @version        0.2.1
 // @namespace      https://tactical.kaumcyber.id/plugins/
 // @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -391,6 +391,26 @@ function wrapper(plugin_info) {
     return text;
   }
 
+  // A 422 from the API carries the offending field and row index, which is the only actionable part.
+  // Printing just the status turned one bad row into an unfixable upload, so read the body and say
+  // which field of which row was refused.
+  function describeRejection(body) {
+    var parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch (e) {
+      return '';
+    }
+    var first = parsed && parsed.detail && parsed.detail[0];
+    if (!first) return '';
+    var loc = (first.loc || []).join('.');
+    // loc is body.portals.<index>.<field>; the index names the row inside this chunk
+    var idx = (first.loc || [])[2];
+    var field = (first.loc || [])[3];
+    var where = typeof idx === 'number' ? 'row ' + idx + (field ? '.' + field : '') : loc;
+    return ' — ' + where + ': ' + (first.msg || 'rejected');
+  }
+
   // Wire shape of one row: the server's field names, not the plugin's short ones.
   function toWire(p) {
     return {
@@ -419,7 +439,14 @@ function wrapper(plugin_info) {
     }).then(
       function (res) {
         if (timer) clearTimeout(timer);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (!res.ok) {
+          return res.text().then(function (body) {
+            var why = describeRejection(body);
+            // the console keeps the full body: the dialog only has room for one line
+            if (!why) console.warn('portal-survey: rejected body - ' + String(body).slice(0, 500));
+            throw new Error('HTTP ' + res.status + why);
+          });
+        }
         return res.json();
       },
       function (err) {
@@ -466,14 +493,24 @@ function wrapper(plugin_info) {
         if (self.state) stats.total = all.length;
         return Promise.resolve(true);
       }
-      var slice = all.slice(pos, pos + chunkSize).map(toWire);
+      var start = pos;
+      var slice = all.slice(start, start + chunkSize).map(toWire);
       pos += chunkSize;
-      return postSnapshot({ portals: slice }).then(function (body) {
-        received += body.received || 0;
-        stored += body.stored || 0;
-        flash('Uploading... ' + Math.min(pos, all.length) + '/' + all.length);
-        return step();
-      });
+      return postSnapshot({ portals: slice }).then(
+        function (body) {
+          received += body.received || 0;
+          stored += body.stored || 0;
+          flash('Uploading... ' + Math.min(pos, all.length) + '/' + all.length);
+          return step();
+        },
+        function (err) {
+          // the server counts rows inside the chunk; name the portal so the operator can act on it
+          var m = /row (\d+)/.exec((err && err.message) || '');
+          var offender = m ? all[start + Number(m[1])] : null;
+          if (offender) err.message += ' (portal: ' + (offender.t || offender.guid) + ')';
+          throw err;
+        }
+      );
     }
 
     flash('Uploading ' + all.length + ' row(s)...');
@@ -607,6 +644,7 @@ function wrapper(plugin_info) {
     thisPlugin.ago = ago;
     thisPlugin.upload = upload;
     thisPlugin.toWire = toWire;
+    thisPlugin.describeRejection = describeRejection; // the e2e test asserts the one-liner
     thisPlugin.readConfig = readConfig;
     thisPlugin.postSnapshot = postSnapshot;
     console.log('portal-survey: ready (v' + VERSION + ')');
