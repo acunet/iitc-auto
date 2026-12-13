@@ -411,19 +411,35 @@ function wrapper(plugin_info) {
     return ' — ' + where + ': ' + (first.msg || 'rejected');
   }
 
+  // The store keeps a sentinel (-1) for "never seen"; the wire spells that as null. Anything outside
+  // the range the API accepts becomes null too, because a single out-of-range value used to reject the
+  // whole chunk and made an 8000-portal survey impossible to upload.
+  function clampInt(value, min, max) {
+    var n = Math.round(Number(value));
+    if (!isFinite(n) || n < min || n > max) return null;
+    return n;
+  }
+
   // Wire shape of one row: the server's field names, not the plugin's short ones.
   function toWire(p) {
+    var level = clampInt(p.lv, -1, 8);
+    var team = clampInt(p.team, 0, 3);
+    var lat = Number(p.lat);
+    var lng = Number(p.lng);
+    var seen = new Date(p.seen);
+    // a row the API cannot accept at all is dropped by the caller, never sent to be rejected
+    if (team === null || !isFinite(lat) || !isFinite(lng) || isNaN(seen.getTime())) return null;
     return {
-      guid: p.guid,
-      portal_name: p.t || null,
-      level: p.lv,
-      team: p.team,
-      health: p.hp < 0 ? null : p.hp,
-      resonators: p.res,
-      links: p.lk,
-      lat: p.lat,
-      lng: p.lng,
-      seen_at: new Date(p.seen).toISOString(),
+      guid: String(p.guid).slice(0, 64),
+      portal_name: p.t ? String(p.t).slice(0, 512) : null,
+      level: level === null ? -1 : level,
+      team: team,
+      health: clampInt(p.hp, 0, 100),
+      resonators: clampInt(p.res, 0, 8),
+      links: clampInt(p.lk, 0, 10000) || 0,
+      lat: lat,
+      lng: lng,
+      seen_at: seen.toISOString(),
     };
   }
 
@@ -475,6 +491,7 @@ function wrapper(plugin_info) {
     var chunkSize = 500;
     var received = 0;
     var stored = 0;
+    var unsendable = 0;
     var pos = 0;
     var self = thisPlugin;
 
@@ -487,15 +504,23 @@ function wrapper(plugin_info) {
           ' row(s) sent, ' +
           stored +
           ' stored' +
-          (received > stored ? ', ' + (received - stored) + ' already newer on the server' : '');
+          (received > stored ? ', ' + (received - stored) + ' already newer on the server' : '') +
+          (unsendable ? ', ' + unsendable + ' dropped (no usable team/position/time)' : '');
         flash(msg);
         console.log('portal-survey: upload done - ' + msg);
         if (self.state) stats.total = all.length;
         return Promise.resolve(true);
       }
       var start = pos;
-      var slice = all.slice(start, start + chunkSize).map(toWire);
+      var chunk = all.slice(start, start + chunkSize);
+      var slice = [];
+      for (var i = 0; i < chunk.length; i++) {
+        var wire = toWire(chunk[i]);
+        if (wire) slice.push(wire);
+        else unsendable++;
+      }
       pos += chunkSize;
+      if (!slice.length) return step(); // a chunk of nothing but unrepresentable rows
       return postSnapshot({ portals: slice }).then(
         function (body) {
           received += body.received || 0;
