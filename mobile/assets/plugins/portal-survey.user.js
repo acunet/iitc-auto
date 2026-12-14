@@ -2,9 +2,9 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.2.2
+// @version        0.2.3
 // @namespace      https://overwatch.web.id/plugins/
-// @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
+// @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*
 // @grant          none
@@ -24,10 +24,14 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.2.2'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.2.3'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
+  // The survey exists to answer deployment questions, and those live at P6 and above. Below the floor
+  // was 94% of a 17829-portal store (P1 alone 6983 rows, low-zoom placeholders 7782) and it filled the
+  // browser's local storage, which is the real ceiling here - not the server.
+  var KEEP_MIN_LEVEL = 6;
   var OWN_TEAM = 2; // ENL
   var TEAM_NAMES = { '-1': '?', 0: 'NEU', 1: 'RES', 2: 'ENL', 3: 'MAC' };
   // Intel hands the team over as a codename ('RESISTANCE') or a single-letter code ('R'); older
@@ -56,7 +60,7 @@ function wrapper(plugin_info) {
   var lastSave = 0;
   var started = false;
 
-  var stats = { total: 0, saved: 0, lastSaved: 0, lastError: '', uploaded: 0, uploadRejected: 0, uploadSkipped: 0 };
+  var stats = { total: 0, saved: 0, lastSaved: 0, lastError: '', uploaded: 0, uploadRejected: 0, uploadSkipped: 0, pruned: 0 };
 
   function now() {
     return Date.now();
@@ -72,6 +76,23 @@ function wrapper(plugin_info) {
       stats.lastError = 'load: ' + ((e && e.message) || e);
       console.warn('portal-survey: ' + stats.lastError);
     }
+  }
+
+  /** Drops rows below the floor. Runs once per load so an existing survey shrinks without re-surveying. */
+  function pruneStore() {
+    var removed = 0;
+    for (var guid in store.portals) {
+      if (store.portals[guid].lv < KEEP_MIN_LEVEL) {
+        delete store.portals[guid];
+        removed++;
+      }
+    }
+    stats.pruned = removed;
+    if (removed) {
+      console.log('portal-survey: pruned ' + removed + ' row(s) below P' + KEEP_MIN_LEVEL);
+      save();
+    }
+    return removed;
   }
 
   function save() {
@@ -125,6 +146,13 @@ function wrapper(plugin_info) {
       if (normalisedTeam === null) normalisedTeam = -1; // 'unknown', spelled the way TEAM_NAMES expects
 
       if (prev && lv < 0 && prev.lv >= 0) lv = prev.lv; // keep the surveyed level, refresh the rest
+
+      // Below the floor: no row. A portal that used to qualify and has since dropped is removed, not
+      // left behind stale.
+      if (lv < KEEP_MIN_LEVEL) {
+        if (prev) delete store.portals[guid];
+        continue;
+      }
 
       store.portals[guid] = {
         guid: guid,
@@ -315,8 +343,6 @@ function wrapper(plugin_info) {
         s.l8.res +
         '</b> &middot; L8 anchors (3+ links) <b>' +
         s.anchors +
-        '</b> &middot; no level yet: <b>' +
-        s.unknown +
         '</b>' +
         (stats.lastError ? '<br><span style="color:#c00">' + escapeHtml(stats.lastError) + '</span>' : '');
     }
@@ -672,6 +698,7 @@ function wrapper(plugin_info) {
     if (started) return;
     started = true;
     load();
+    pruneStore();
     loadCfg();
 
     if (window.IITC && IITC.toolbox) {
@@ -731,6 +758,8 @@ function wrapper(plugin_info) {
     thisPlugin.unsendableReason = unsendableReason;
     thisPlugin.teamId = teamId;
     thisPlugin.VERSION = VERSION; // the test pins it to @version: they drifted once and read as a stale cache
+    thisPlugin.KEEP_MIN_LEVEL = KEEP_MIN_LEVEL;
+    thisPlugin.pruneStore = pruneStore;
     thisPlugin.readConfig = readConfig;
     thisPlugin.postSnapshot = postSnapshot;
     console.log('portal-survey: ready (v' + VERSION + ')');
