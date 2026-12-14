@@ -3,7 +3,7 @@
 // @name           IITC plugin: Ops Overlay
 // @category       Misc
 // @version        0.5.0
-// @namespace      https://tactical.kaumcyber.id/plugins/
+// @namespace      https://overwatch.web.id/plugins/
 // @description    Draw what the ops backend knows onto the map: where the threat faction's XMP attacks reach, battle-beacon countdowns, and portals with recent tandem (bag-account) patterns.
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*

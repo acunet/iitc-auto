@@ -3,7 +3,7 @@
 // @name           IITC plugin: Portal Survey
 // @category       Misc
 // @version        0.2.1
-// @namespace      https://tactical.kaumcyber.id/plugins/
+// @namespace      https://overwatch.web.id/plugins/
 // @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
 // @match          https://intel-x.ingress.com/*
