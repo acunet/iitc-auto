@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.2.1
+// @version        0.2.2
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index every portal your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which anchors carry the most links, what you have never surveyed yet. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,12 +24,27 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.2.0';
+  var VERSION = '0.2.2'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
   var OWN_TEAM = 2; // ENL
   var TEAM_NAMES = { '-1': '?', 0: 'NEU', 1: 'RES', 2: 'ENL', 3: 'MAC' };
+  // Intel hands the team over as a codename ('RESISTANCE') or a single-letter code ('R'); older
+  // builds gave the numeric id. Storing the raw value made every row unsendable (the API wants 0..3)
+  // and made the L8 counters read zero, so normalise at both ends: on the way into the store and on
+  // the way out, which repairs a store written by an older version.
+  var TEAM_IDS = { N: 0, R: 1, E: 2, M: 3, NEUTRAL: 0, RESISTANCE: 1, ENLIGHTENED: 2, MACHINA: 3 };
+
+  /** 0..3, or null when the team is not one we know. Never guesses: unknown is not neutral. */
+  function teamId(value) {
+    if (typeof value === 'number') return value >= 0 && value <= 3 && Math.round(value) === value ? value : null;
+    if (typeof value === 'string') {
+      var id = TEAM_IDS[value.trim().toUpperCase()];
+      return id === undefined ? null : id;
+    }
+    return null;
+  }
 
   // Server settings are their own key: the survey data is big and a settings write must never rewrite it.
   var LS_CFG = 'plugin-portal-survey-settings';
@@ -106,6 +121,8 @@ function wrapper(plugin_info) {
       var prev = store.portals[guid];
       var lv = d.level === undefined ? -1 : d.level;
       var team = d.team !== undefined ? d.team : portal.options.team;
+      var normalisedTeam = teamId(team);
+      if (normalisedTeam === null) normalisedTeam = -1; // 'unknown', spelled the way TEAM_NAMES expects
 
       if (prev && lv < 0 && prev.lv >= 0) lv = prev.lv; // keep the surveyed level, refresh the rest
 
@@ -115,7 +132,7 @@ function wrapper(plugin_info) {
         lat: d.latE6 / 1e6,
         lng: d.lngE6 / 1e6,
         lv: lv,
-        team: team,
+        team: normalisedTeam,
         hp: d.health === undefined ? (prev ? prev.hp : -1) : d.health,
         res: d.resCount === undefined ? (prev ? prev.res : 0) : d.resCount,
         lk: counts[guid] || 0,
@@ -420,10 +437,29 @@ function wrapper(plugin_info) {
     return n;
   }
 
+  /** One value, short enough for a dialog line, with its type: a string where a number belongs reads differently. */
+  function brief(value) {
+    if (value === undefined) return 'undefined';
+    if (value === null) return 'null';
+    return typeof value + ' ' + String(value).slice(0, 24);
+  }
+
+  /**
+   * Why a stored row cannot be sent at all. The first version counted these and said nothing else, so
+   * "17777 dropped" was unactionable: it could be a missing team, a bad position or an unreadable
+   * timestamp. Naming the field is the difference between a bug report and a mystery.
+   */
+  function unsendableReason(p) {
+    if (teamId(p.team) === null) return 'team ' + brief(p.team);
+    if (!isFinite(Number(p.lat)) || !isFinite(Number(p.lng))) return 'position ' + brief(p.lat) + ',' + brief(p.lng);
+    if (isNaN(new Date(p.seen).getTime())) return 'time ' + brief(p.seen);
+    return '';
+  }
+
   // Wire shape of one row: the server's field names, not the plugin's short ones.
   function toWire(p) {
     var level = clampInt(p.lv, -1, 8);
-    var team = clampInt(p.team, 0, 3);
+    var team = teamId(p.team);
     var lat = Number(p.lat);
     var lng = Number(p.lng);
     var seen = new Date(p.seen);
@@ -492,6 +528,7 @@ function wrapper(plugin_info) {
     var received = 0;
     var stored = 0;
     var unsendable = 0;
+    var dropped = {};
     var pos = 0;
     var self = thisPlugin;
 
@@ -505,7 +542,7 @@ function wrapper(plugin_info) {
           stored +
           ' stored' +
           (received > stored ? ', ' + (received - stored) + ' already newer on the server' : '') +
-          (unsendable ? ', ' + unsendable + ' dropped (no usable team/position/time)' : '');
+          (unsendable ? ', ' + unsendable + ' dropped (' + topReason(dropped) + ')' : '');
         flash(msg);
         console.log('portal-survey: upload done - ' + msg);
         if (self.state) stats.total = all.length;
@@ -516,8 +553,16 @@ function wrapper(plugin_info) {
       var slice = [];
       for (var i = 0; i < chunk.length; i++) {
         var wire = toWire(chunk[i]);
-        if (wire) slice.push(wire);
-        else unsendable++;
+        if (wire) {
+          slice.push(wire);
+          continue;
+        }
+        unsendable++;
+        var why = unsendableReason(chunk[i]);
+        dropped[why] = (dropped[why] || 0) + 1;
+        if (unsendable === 1) {
+          console.warn('portal-survey: first unsendable row ->', why, chunk[i]);
+        }
       }
       pos += chunkSize;
       if (!slice.length) return step(); // a chunk of nothing but unrepresentable rows
@@ -544,6 +589,19 @@ function wrapper(plugin_info) {
       console.warn('portal-survey: upload failed - ' + ((e && e.message) || e));
       return false;
     });
+  }
+
+  /** The most common reason a row was dropped, with its count — not a list of everything. */
+  function topReason(dropped) {
+    var best = '';
+    var count = 0;
+    for (var reason in dropped) {
+      if (dropped[reason] > count) {
+        best = reason;
+        count = dropped[reason];
+      }
+    }
+    return best ? best + ' ×' + count : 'no usable team/position/time';
   }
 
   function closePluginDialogs() {
@@ -670,6 +728,9 @@ function wrapper(plugin_info) {
     thisPlugin.upload = upload;
     thisPlugin.toWire = toWire;
     thisPlugin.describeRejection = describeRejection; // the e2e test asserts the one-liner
+    thisPlugin.unsendableReason = unsendableReason;
+    thisPlugin.teamId = teamId;
+    thisPlugin.VERSION = VERSION; // the test pins it to @version: they drifted once and read as a stale cache
     thisPlugin.readConfig = readConfig;
     thisPlugin.postSnapshot = postSnapshot;
     console.log('portal-survey: ready (v' + VERSION + ')');
