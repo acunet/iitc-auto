@@ -2,7 +2,7 @@
 // @id             iitc-plugin-tactical-relay
 // @name           IITC plugin: Tactical Relay
 // @category       Misc
-// @version        0.2.5
+// @version        0.2.6
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Relay COMM activity to an ops backend. Sends nothing until a token is set (dry-run by default).
 // @match          https://intel.ingress.com/*
@@ -18,7 +18,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.tacticalRelay = function () {});
 
-  var VERSION = '0.2.5';
+  var VERSION = '0.2.6';
   var LS_KEY = 'plugin-tactical-relay-settings';
   // A stuck POST would keep the queue in flight forever and then every later event is dropped.
   var SEND_TIMEOUT_MS = 20000;
@@ -126,6 +126,18 @@ function wrapper(plugin_info) {
     return geoPortals.reduce(function (best, p) {
       return metresBetween(lastPosition, p) < metresBetween(lastPosition, best) ? p : best;
     }, geoPortals[0]);
+  }
+
+  // The OTHER endpoint of a link: the markup portal the agent was not standing at. A field names three
+  // portals and a destroy names the link's two ends, so only a link event takes a second endpoint.
+  function otherEnd(portals, chosen) {
+    for (var i = 0; i < portals.length; i++) {
+      if (portals[i] !== chosen) {
+        var pos = portalLatLng(portals[i]);
+        if (pos) return pos;
+      }
+    }
+    return null;
   }
 
   // Joined TEXT runs are matched with a space on both ends: the default phrases carry their own spaces
@@ -380,9 +392,12 @@ function wrapper(plugin_info) {
       if (!player || !player.plain) return null;
       // A link carries BOTH ends in the markup. Taking the first one plotted the far endpoint as if the
       // agent had been there, which showed up in the activity trail as a teleport across the city.
-      var portal = actionPortal(entries(markup, 'PORTAL'), previous || null);
+      var portals = entries(markup, 'PORTAL');
+      var portal = actionPortal(portals, previous || null);
       var text = plainText(markup);
       var action = classify(text, cfg.phrases && Object.keys(cfg.phrases).length ? mergePhrases(cfg.phrases) : DEFAULT_PHRASES);
+      // A link is a line between two portals: the map's arc needs the far end too (lat2/lng2).
+      var farPos = action === 'link' ? otherEnd(portals, portal) : null;
       // A destroy/neutralize broadcast is written from the defender's side: plext.team and the portal team
       // both name the thing being destroyed, and the same guid reaches all three COMM channels (the first
       // copy wins the dedupe), so neither can be trusted to name the attacker. The victim is never on the
@@ -398,6 +413,8 @@ function wrapper(plugin_info) {
         portal_name: portal ? portal.name || null : null,
         lat: portal && typeof portal.latE6 === 'number' ? portal.latE6 / 1e6 : null,
         lng: portal && typeof portal.lngE6 === 'number' ? portal.lngE6 / 1e6 : null,
+        lat2: farPos ? farPos.lat : null,
+        lng2: farPos ? farPos.lng : null,
         recorded_at: new Date(item[1]).toISOString(),
         raw_text: text.trim(),
       };
