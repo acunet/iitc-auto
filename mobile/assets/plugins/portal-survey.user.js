@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.3.1
+// @version        0.3.2
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.3.1'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.3.2'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -190,6 +190,8 @@ function wrapper(plugin_info) {
     return out;
   }
 
+  var RARITY_SHORT = { COMMON: 'C', RARE: 'R', VERY_RARE: 'VR' };
+
   function modLabel(m) {
     var raw = String(m.n || '');
     // intel already sends display names ("Aegis Shield", "SoftBank Ultra Link"); only rewrite UPPER_SNAKE
@@ -202,9 +204,16 @@ function wrapper(plugin_info) {
               return c.toUpperCase();
             })
         : raw;
-    var rarity = String(m.r || '').toLowerCase().replace(/_/g, ' ');
+    var rawRarity = String(m.r || '').trim();
+    var rarity =
+      RARITY_SHORT[rawRarity.toUpperCase().replace(/ /g, '_')] ||
+      (rawRarity
+        ? rawRarity.toLowerCase().replace(/_/g, ' ').replace(/^\w/, function (c) {
+            return c.toUpperCase();
+          })
+        : '');
     if (!rarity) return name;
-    return rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' ' + name;
+    return rarity + ' ' + name;
   }
 
   function modsText(p) {
