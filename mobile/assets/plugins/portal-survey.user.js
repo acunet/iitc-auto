@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.2.4
+// @version        0.3.0
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.2.4'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.3.0'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -166,9 +166,80 @@ function wrapper(plugin_info) {
         res: d.resCount === undefined ? (prev ? prev.res : 0) : d.resCount,
         lk: counts[guid] || 0,
         seen: t,
+        // a map refresh knows nothing about mods: keep what the last portal click recorded
+        mods: prev ? prev.mods : undefined,
+        mseen: prev ? prev.mseen : undefined,
       };
     }
 
+    stats.total = Object.keys(store.portals).length;
+    saveSoon();
+  }
+
+  // Mods only exist in portal detail - the response to the operator opening a portal. Map tiles never
+  // carry them, so this hook adds no request to intel: it reads what the click already fetched.
+  // Clicked-and-empty is `[]`; never opened stays undefined (the two must not be confused).
+  function parseMods(details) {
+    var out = [];
+    var mods = (details && details.mods) || [];
+    for (var i = 0; i < mods.length; i++) {
+      var m = mods[i];
+      if (!m || !m.name) continue;
+      out.push({ n: String(m.name).slice(0, 64), r: String(m.rarity || '').slice(0, 32) });
+    }
+    return out;
+  }
+
+  function modLabel(m) {
+    var name = String(m.n || '')
+      .toLowerCase()
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, function (c) {
+        return c.toUpperCase();
+      });
+    var rarity = String(m.r || '').toLowerCase().replace(/_/g, ' ');
+    if (!rarity) return name;
+    return rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' ' + name;
+  }
+
+  function modsText(p) {
+    if (!p || !p.mods) return '';
+    if (!p.mods.length) return 'none';
+    return p.mods.map(modLabel).join(', ');
+  }
+
+  // Clicking a portal loads its detail (level, health, mods) - the row is refreshed from it, and the
+  // timestamp moves so the mods are not newer than what the upload's "newer wins" rule accepts.
+  function recordMods(data) {
+    if (!data || !data.success || !data.guid || !data.details) return;
+    var d = data.details;
+    var prev = store.portals[data.guid];
+    var lv = d.level === undefined ? -1 : d.level;
+    if (prev && lv < 0 && prev.lv >= 0) lv = prev.lv;
+    if (lv < KEEP_MIN_LEVEL) {
+      if (prev) delete store.portals[data.guid]; // same floor rule as record()
+      return;
+    }
+    if (d.latE6 === undefined || d.lngE6 === undefined) {
+      if (!prev) return;
+    }
+    var team = teamId(d.team !== undefined ? d.team : prev ? prev.team : -1);
+    if (team === null) team = -1;
+    var t = now();
+    store.portals[data.guid] = {
+      guid: data.guid,
+      t: d.title || (prev ? prev.t : ''),
+      lat: d.latE6 !== undefined ? d.latE6 / 1e6 : prev.lat,
+      lng: d.lngE6 !== undefined ? d.lngE6 / 1e6 : prev.lng,
+      lv: lv,
+      team: team,
+      hp: d.health === undefined ? (prev ? prev.hp : -1) : d.health,
+      res: d.resCount === undefined ? (prev ? prev.res : 0) : d.resCount,
+      lk: prev ? prev.lk : 0,
+      seen: t,
+      mods: parseMods(d),
+      mseen: t,
+    };
     stats.total = Object.keys(store.portals).length;
     saveSoon();
   }
@@ -225,7 +296,7 @@ function wrapper(plugin_info) {
   }
 
   function csv(rows) {
-    var head = 'guid,title,level,team,health,resonators,links,lat,lng,last_seen';
+    var head = 'guid,title,level,team,health,resonators,links,lat,lng,last_seen,mods,mods_seen';
     var out = [head];
     for (var i = 0; i < rows.length; i++) {
       var p = rows[i];
@@ -241,6 +312,8 @@ function wrapper(plugin_info) {
           p.lat.toFixed(6),
           p.lng.toFixed(6),
           new Date(p.seen).toISOString(),
+          '"' + String(modsText(p)).replace(/"/g, '""') + '"',
+          p.mseen ? new Date(p.mseen).toISOString() : '',
         ].join(',')
       );
     }
@@ -259,6 +332,7 @@ function wrapper(plugin_info) {
           'res ' + p.res,
           'links ' + p.lk,
           p.hp < 0 ? 'hp ?' : p.hp + '%',
+          'mods ' + (p.mods ? modsText(p) : '?'),
           ago(p.seen),
           p.lat.toFixed(5) + ',' + p.lng.toFixed(5),
         ].join(' | ')
@@ -299,7 +373,7 @@ function wrapper(plugin_info) {
     var shown = rows.slice(0, 200);
     var html = ['<table style="font-size:12px;border-collapse:collapse;width:100%">'];
     html.push(
-      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th>Seen</th></tr>'
+      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th style="text-align:left">Mods</th><th>Seen</th></tr>'
     );
     for (var i = 0; i < shown.length; i++) {
       var p = shown[i];
@@ -316,6 +390,8 @@ function wrapper(plugin_info) {
           p.res +
           '</td><td style="text-align:center">' +
           p.lk +
+          '</td><td style="text-align:left">' +
+          escapeHtml(p.mods ? modsText(p) : '?') +
           '</td><td style="text-align:center">' +
           ago(p.seen) +
           '</td></tr>'
@@ -505,6 +581,8 @@ function wrapper(plugin_info) {
       lat: lat,
       lng: lng,
       seen_at: seen.toISOString(),
+      mods: p.mods ? p.mods.map(function (m) { return { name: m.n, rarity: m.r }; }) : null,
+      mods_seen_at: p.mods && p.mseen ? new Date(p.mseen).toISOString() : null,
     };
   }
 
@@ -745,6 +823,7 @@ function wrapper(plugin_info) {
     }
 
     window.addHook('mapDataRefreshEnd', record);
+    window.addHook('portalDetailLoaded', recordMods);
     window.addHook('mapDataEntityInject', function () {
       // cached portals are injected before rendering; nothing to do but keep the count honest
       stats.total = Object.keys(store.portals).length;
@@ -756,6 +835,9 @@ function wrapper(plugin_info) {
       return { store: store, stats: stats, cfg: cfg, filters: readFilters };
     };
     thisPlugin.record = record;
+    thisPlugin.recordMods = recordMods;
+    thisPlugin.parseMods = parseMods;
+    thisPlugin.modsText = modsText;
     thisPlugin.filterRows = filterRows;
     thisPlugin.csv = csv;
     thisPlugin.pasteList = pasteList;
