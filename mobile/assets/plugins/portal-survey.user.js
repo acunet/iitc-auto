@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.3.0
+// @version        0.3.1
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.3.0'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.3.1'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -191,12 +191,17 @@ function wrapper(plugin_info) {
   }
 
   function modLabel(m) {
-    var name = String(m.n || '')
-      .toLowerCase()
-      .replace(/_/g, ' ')
-      .replace(/\b\w/g, function (c) {
-        return c.toUpperCase();
-      });
+    var raw = String(m.n || '');
+    // intel already sends display names ("Aegis Shield", "SoftBank Ultra Link"); only rewrite UPPER_SNAKE
+    var name =
+      raw.indexOf('_') !== -1 || raw === raw.toUpperCase()
+        ? raw
+            .toLowerCase()
+            .replace(/_/g, ' ')
+            .replace(/\b\w/g, function (c) {
+              return c.toUpperCase();
+            })
+        : raw;
     var rarity = String(m.r || '').toLowerCase().replace(/_/g, ' ');
     if (!rarity) return name;
     return rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' ' + name;
