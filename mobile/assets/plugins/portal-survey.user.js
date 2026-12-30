@@ -406,6 +406,8 @@ function wrapper(plugin_info) {
     try {
       var raw = window.localStorage.getItem(LS_CFG);
       if (raw) cfg = Object.assign({}, DEFAULTS, JSON.parse(raw));
+      // an older save wrote apiBase:'' when the field was blank; that must not hide the default
+      if (!cfg.apiBase) cfg.apiBase = DEFAULT_API;
     } catch (e) {
       cfg = Object.assign({}, DEFAULTS); // an unreadable config means "not configured", never "send anyway"
     }
