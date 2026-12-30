@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.2.3
+// @version        0.2.4
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.2.3'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.2.4'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -52,11 +52,12 @@ function wrapper(plugin_info) {
 
   // Server settings are their own key: the survey data is big and a settings write must never rewrite it.
   var LS_CFG = 'plugin-portal-survey-settings';
-  var DEFAULTS = { apiBase: '', token: '' };
+  var DEFAULT_API = 'https://overwatch.web.id'; // the ops box every operator uploads to
+  var DEFAULTS = { apiBase: DEFAULT_API, token: '' };
 
   // guid -> { guid, t (title), lat, lng, lv (-1 = not surveyed yet), team, hp, res, lk (links), seen }
   var store = { v: 1, portals: {} };
-  var cfg = { apiBase: '', token: '' };
+  var cfg = { apiBase: DEFAULT_API, token: '' };
   var lastSave = 0;
   var started = false;
 
@@ -406,7 +407,7 @@ function wrapper(plugin_info) {
       var raw = window.localStorage.getItem(LS_CFG);
       if (raw) cfg = Object.assign({}, DEFAULTS, JSON.parse(raw));
     } catch (e) {
-      cfg = { apiBase: '', token: '' }; // an unreadable config means "not configured", never "send anyway"
+      cfg = Object.assign({}, DEFAULTS); // an unreadable config means "not configured", never "send anyway"
     }
   }
 
@@ -539,8 +540,12 @@ function wrapper(plugin_info) {
   // view - the filters are for reading, and the server answers "who is L8 here" better than you do.
   function upload() {
     readConfig();
-    if (!/^https?:\/\//.test(cfg.apiBase) || !cfg.token) {
-      flash('Set the relay endpoint and token first. Nothing is sent until both are filled.');
+    if (!/^https?:\/\//.test(cfg.apiBase)) {
+      flash('Set the relay endpoint first. Nothing is sent until it is filled.');
+      return Promise.resolve(false);
+    }
+    if (!cfg.token) {
+      flash('Set the upload token first. Nothing is sent until it is filled.');
       return Promise.resolve(false);
     }
     var all = [];
@@ -672,6 +677,7 @@ function wrapper(plugin_info) {
       width: 'auto',
       buttons: {
         'Apply\nfilters': function () {
+          readConfig(); // typing then closing must not lose the endpoint/token
           paint();
         },
         'Export\nCSV': function () {
@@ -687,10 +693,14 @@ function wrapper(plugin_info) {
           wipe();
         },
         Close: function () {
+          readConfig();
           if (typeof $ === 'function') $(this).closest('.ui-dialog').dialog('close');
         },
       },
     });
+    // Settings are saved as they change (and on Close), not only when an upload runs: the endpoint is
+    // prefilled, so a fresh install only needs the token typed once.
+    if (typeof $ === 'function') $('#ps-api, #ps-token').on('change', readConfig);
     paint();
   }
 
