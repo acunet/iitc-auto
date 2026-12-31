@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.3.2
+// @version        0.4.0
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.3.2'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.4.0'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -33,6 +33,21 @@ function wrapper(plugin_info) {
   // browser's local storage, which is the real ceiling here - not the server.
   var KEEP_MIN_LEVEL = 6;
   var OWN_TEAM = 2; // ENL
+  // "Click for me" limits. Opening a portal is one detail request, the same one a manual click makes.
+  // A batch keeps human spacing (4-8 s) and a hard cap per run so the request pattern never reads as
+  // a scraper; anything faster is where a ban lives.
+  var SCAN_MIN_MS = 4000;
+  var SCAN_MAX_MS = 8000;
+  var SCAN_MAX = 25;
+  // Mod filter presets mirror the dashboard's (farming = HS + MH + both Ito En variants): a row matches
+  // when it carries at least one of these mods. Keys are the normal form from normMod().
+  var MOD_NAMES = {
+    farming: ['heat sink', 'multi-hack', 'ito en transmuter (+)', 'ito en transmuter (-)'],
+    'heat sink': ['heat sink'],
+    'multi-hack': ['multi-hack'],
+    'ito+': ['ito en transmuter (+)'],
+    'ito-': ['ito en transmuter (-)'],
+  };
   var TEAM_NAMES = { '-1': '?', 0: 'NEU', 1: 'RES', 2: 'ENL', 3: 'MAC' };
   // Intel hands the team over as a codename ('RESISTANCE') or a single-letter code ('R'); older
   // builds gave the numeric id. Storing the raw value made every row unsendable (the API wants 0..3)
@@ -222,6 +237,19 @@ function wrapper(plugin_info) {
     return p.mods.map(modLabel).join(', ');
   }
 
+  // Intel sends both display names ("Multi-hack", "Ito En Transmuter (+)") and UPPER_SNAKE codes
+  // ("HEAT_SINK"), so both sides are folded through the same normal form before comparing.
+  function normMod(name) {
+    return String(name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/ plus$/, ' (+)')
+      .replace(/ minus$/, ' (-)')
+      .replace(/^multi hack$/, 'multi-hack');
+  }
+
   // Clicking a portal loads its detail (level, health, mods) - the row is refreshed from it, and the
   // timestamp moves so the mods are not newer than what the upload's "newer wins" rule accepts.
   function recordMods(data) {
@@ -280,6 +308,20 @@ function wrapper(plugin_info) {
     return 2 * R * Math.asin(Math.sqrt(s));
   }
 
+  // undefined = never opened (mods unknown); [] = opened, no mods; a list = the mods seen.
+  function modFilterMatch(p, mod) {
+    if (!mod || mod === 'any') return true;
+    if (mod === 'missing') return p.mods === undefined;
+    if (mod === 'known') return p.mods !== undefined;
+    if (mod === 'none') return p.mods !== undefined && p.mods.length === 0;
+    var want = MOD_NAMES[mod];
+    if (!want || !p.mods) return false;
+    for (var i = 0; i < p.mods.length; i++) {
+      if (want.indexOf(normMod(p.mods[i].n)) !== -1) return true;
+    }
+    return false;
+  }
+
   function filterRows(cfg) {
     var f = cfg || {};
     var minLevel = f.minLevel === '' || f.minLevel === undefined ? -1 : Number(f.minLevel);
@@ -291,6 +333,7 @@ function wrapper(plugin_info) {
       if (p.lv < minLevel) continue;
       if (!teamFilterMatch(p.team, f.faction)) continue;
       if (radius && distanceKm(radius, p) > radius.km) continue;
+      if (!modFilterMatch(p, f.mods)) continue;
       rows.push(p);
     }
 
@@ -376,10 +419,12 @@ function wrapper(plugin_info) {
     var min = document.getElementById('ps-min');
     var faction = document.getElementById('ps-faction');
     var radius = document.getElementById('ps-radius');
+    var mods = document.getElementById('ps-mods');
     return {
       minLevel: min ? min.value : '',
       faction: faction ? faction.value : 'all',
       radius: radius ? radius.value : '',
+      mods: mods ? mods.value : 'any',
     };
   }
 
@@ -387,7 +432,7 @@ function wrapper(plugin_info) {
     var shown = rows.slice(0, 200);
     var html = ['<table style="font-size:12px;border-collapse:collapse;width:100%">'];
     html.push(
-      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th style="text-align:left">Mods</th><th>Seen</th></tr>'
+      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th style="text-align:left">Mods</th><th>Seen</th><th></th></tr>'
     );
     for (var i = 0; i < shown.length; i++) {
       var p = shown[i];
@@ -405,10 +450,12 @@ function wrapper(plugin_info) {
           '</td><td style="text-align:center">' +
           p.lk +
           '</td><td style="text-align:left">' +
-          escapeHtml(p.mods ? modsText(p) : '?') +
+          escapeHtml(p.mods === undefined ? '?' : modsText(p)) +
           '</td><td style="text-align:center">' +
           ago(p.seen) +
-          '</td></tr>'
+          '</td><td><button class="ps-go" data-guid="' +
+          escapeHtml(p.guid) +
+          '" title="Open this portal: one detail request, the same as clicking it">Go</button></td></tr>'
       );
     }
     html.push('</table>');
@@ -417,7 +464,7 @@ function wrapper(plugin_info) {
   }
 
   function escapeHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
   function paint() {
@@ -490,6 +537,133 @@ function wrapper(plugin_info) {
     save();
     paint();
     return true;
+  }
+
+  //
+  // "Click for me": the same work a manual click does, at human pace.
+  //
+  // openPortal takes the exact click path (portal.display.select + renderDetails), and renderDetails
+  // asks intel for details only when the 20-minute cache is stale. The request count equals the
+  // number of portals opened, one at a time; a batch spaces them 4-8 s apart, caps at SCAN_MAX per
+  // run, stops on the first failed request, and stops when the dialog closes.
+  //
+  function say(text) {
+    var el = document.getElementById('ps-scan-status');
+    if (el) el.textContent = text;
+    stats.scanStatus = text;
+    return text;
+  }
+
+  function openPortal(guid) {
+    var p = store.portals[guid];
+    if (!p) return null;
+    if (window.map && typeof window.map.setView === 'function') {
+      var z = window.map.getZoom ? window.map.getZoom() : MIN_ZOOM_HINT;
+      window.map.setView([p.lat, p.lng], Math.max(z, MIN_ZOOM_HINT));
+    }
+    var details = window.IITC && IITC.portal && IITC.portal.details;
+    if (!details || typeof details.request !== 'function') return null;
+    var fresh = typeof details.isFresh === 'function' ? details.isFresh(guid) : false;
+    if (window.portals && window.portals[guid] && IITC.portal.display && IITC.portal.display.renderDetails) {
+      if (typeof IITC.portal.display.select === 'function') IITC.portal.display.select(guid, 'portal-survey');
+      IITC.portal.display.renderDetails(guid); // requests only when the cache is stale
+    }
+    if (!fresh) return details.request(guid); // deduped with the call above by IITC's requestQueue
+    if (typeof details.get === 'function') {
+      var cached = details.get(guid);
+      if (cached) recordMods({ guid: guid, success: true, details: cached });
+    }
+    return Promise.resolve();
+  }
+
+  function goGuid(guid) {
+    var pending = openPortal(guid);
+    if (pending && typeof pending.then === 'function') {
+      pending.then(function () {
+        paint();
+      }, function () {
+        say('portal detail request failed');
+      });
+    }
+    return pending;
+  }
+
+  function nextUnknown() {
+    var rows = filterRows(readFilters());
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].mods === undefined) {
+        goGuid(rows[i].guid);
+        return rows[i];
+      }
+    }
+    say('nothing unclicked in this filter');
+    return null;
+  }
+
+  var scan = { running: false, total: 0, done: 0, timer: null, queue: [] };
+
+  function scanQueue() {
+    var rows = filterRows(readFilters());
+    var out = [];
+    for (var i = 0; i < rows.length && out.length < SCAN_MAX; i++) {
+      if (rows[i].mods === undefined) out.push(rows[i].guid);
+    }
+    return out;
+  }
+
+  function stopScan(text) {
+    if (scan.timer) {
+      clearTimeout(scan.timer);
+      scan.timer = null;
+    }
+    scan.running = false;
+    scan.queue = [];
+    if (text) say(text);
+    return scan;
+  }
+
+  function scheduleScan() {
+    if (!scan.running) return;
+    var wait = SCAN_MIN_MS + Math.random() * (SCAN_MAX_MS - SCAN_MIN_MS);
+    scan.timer = setTimeout(scanStep, wait);
+    say('scan ' + scan.done + '/' + scan.total + ' - next in ' + Math.round(wait / 1000) + 's (Stop to cancel)');
+  }
+
+  function scanStep() {
+    scan.timer = null;
+    if (!scan.running) return;
+    if (!scan.queue.length) return stopScan('scan done: ' + scan.done + '/' + scan.total + ' opened');
+    var guid = scan.queue.shift();
+    var p = store.portals[guid];
+    say('scan ' + (scan.done + 1) + '/' + scan.total + ' - ' + ((p && p.t) || guid));
+    var pending = openPortal(guid);
+    scan.done++;
+    if (!pending || typeof pending.then !== 'function') {
+      return stopScan('scan stopped: portal detail API is not available');
+    }
+    pending.then(function () {
+      paint();
+      if (scan.queue.length) scheduleScan();
+      else stopScan('scan done: ' + scan.done + '/' + scan.total + ' opened');
+    }, function () {
+      stopScan('scan stopped on a failed request at ' + scan.done + '/' + scan.total + ' - leaving intel alone');
+    });
+  }
+
+  function startScan() {
+    if (scan.running) return scan;
+    var queue = scanQueue();
+    if (!queue.length) {
+      say('nothing to scan: no unclicked portal in this filter');
+      return scan;
+    }
+    scan = { running: true, total: queue.length, done: 0, timer: null, queue: queue };
+    scheduleScan();
+    return scan;
+  }
+
+  function scanState() {
+    return { running: scan.running, total: scan.total, done: scan.done, queued: scan.queue.length };
   }
 
   function loadCfg() {
@@ -747,6 +921,17 @@ function wrapper(plugin_info) {
       '<option value="enemy">enemy (RES/MAC)</option><option value="all">all</option>' +
       '<option value="2">ENL</option><option value="1">RES</option></select>' +
       '<label for="ps-radius">Near (lat,lng,km)</label><input id="ps-radius" placeholder="-8.65,115.21,5" style="width:150px">' +
+      '<label for="ps-mods">Mods</label><select id="ps-mods">' +
+      '<option value="any">any</option>' +
+      '<option value="missing">not clicked yet (?)</option>' +
+      '<option value="farming">farming (HS / MH / ITO)</option>' +
+      '<option value="heat sink">Heat Sink</option>' +
+      '<option value="multi-hack">Multi-hack</option>' +
+      '<option value="ito+">ITO EN (+)</option>' +
+      '<option value="ito-">ITO EN (-)</option>' +
+      '<option value="none">clicked, no mods</option>' +
+      '<option value="known">clicked (mods known)</option>' +
+      '</select>' +
       '</div>' +
       '<div style="display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:13px;margin-top:10px;border-top:1px solid #ccc;padding-top:8px">' +
       '<label for="ps-api">Relay endpoint</label><input id="ps-api" placeholder="https://ops.example.com" style="width:220px" value="' +
@@ -762,6 +947,12 @@ function wrapper(plugin_info) {
       '; below ' +
       MIN_ZOOM_HINT +
       ' intel sends no portal levels, so pan a surveyed area again zoomed in to fill them.</p>' +
+      '<p style="font-size:12px;margin:6px 0 0"><button id="ps-next">Next unclicked</button> ' +
+      '<button id="ps-scan">Scan up to ' +
+      SCAN_MAX +
+      '</button> ' +
+      '<button id="ps-stop">Stop</button></p>' +
+      '<p id="ps-scan-status" style="font-size:12px;margin:4px 0"></p>' +
       '<p id="ps-status" style="margin:6px 0;font-size:13px"></p>' +
       '<div id="ps-out" style="max-height:300px;overflow:auto;border-top:1px solid #ccc;padding-top:4px"></div>';
 
@@ -769,6 +960,9 @@ function wrapper(plugin_info) {
       title: 'Portal Survey v' + VERSION,
       html: html,
       width: 'auto',
+      closeCallback: function () {
+        stopScan(); // a batch must never keep requesting intel after the dialog is gone
+      },
       buttons: {
         'Apply\nfilters': function () {
           readConfig(); // typing then closing must not lose the endpoint/token
@@ -794,7 +988,21 @@ function wrapper(plugin_info) {
     });
     // Settings are saved as they change (and on Close), not only when an upload runs: the endpoint is
     // prefilled, so a fresh install only needs the token typed once.
-    if (typeof $ === 'function') $('#ps-api, #ps-token').on('change', readConfig);
+    if (typeof $ === 'function') {
+      $('#ps-api, #ps-token').on('change', readConfig);
+      $('#ps-next').on('click', function () {
+        nextUnknown();
+      });
+      $('#ps-scan').on('click', function () {
+        startScan();
+      });
+      $('#ps-stop').on('click', function () {
+        stopScan('scan stopped');
+      });
+      $('#ps-out').on('click', 'button.ps-go', function () {
+        goGuid(this.getAttribute('data-guid'));
+      });
+    }
     paint();
   }
 
@@ -870,6 +1078,14 @@ function wrapper(plugin_info) {
     thisPlugin.pruneStore = pruneStore;
     thisPlugin.readConfig = readConfig;
     thisPlugin.postSnapshot = postSnapshot;
+    thisPlugin.normMod = normMod;
+    thisPlugin.modFilterMatch = modFilterMatch;
+    thisPlugin.openPortal = openPortal;
+    thisPlugin.goGuid = goGuid;
+    thisPlugin.nextUnknown = nextUnknown;
+    thisPlugin.startScan = startScan;
+    thisPlugin.stopScan = stopScan;
+    thisPlugin.scanState = scanState;
     console.log('portal-survey: ready (v' + VERSION + ')');
   };
 
