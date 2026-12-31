@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.5.0
+// @version        0.5.2
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.5.0'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.5.2'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -32,7 +32,6 @@ function wrapper(plugin_info) {
   // was 94% of a 17829-portal store (P1 alone 6983 rows, low-zoom placeholders 7782) and it filled the
   // browser's local storage, which is the real ceiling here - not the server.
   var KEEP_MIN_LEVEL = 6;
-  var OWN_TEAM = 2; // ENL
   // "Click for me" limits. Opening a portal is one detail request, the same one a manual click makes.
   // A batch keeps human spacing (4-8 s) and a hard cap per run so the request pattern never reads as
   // a scraper; anything faster is where a ban lives.
@@ -68,7 +67,10 @@ function wrapper(plugin_info) {
   // Server settings are their own key: the survey data is big and a settings write must never rewrite it.
   var LS_CFG = 'plugin-portal-survey-settings';
   var DEFAULT_API = 'https://overwatch.web.id'; // the ops box every operator uploads to
-  var DEFAULTS = { apiBase: DEFAULT_API, token: '' };
+  // autoUpload: after a portal detail lands, post the changed rows once clicks go quiet (45 s).
+  // uploadedAt remembers when the last completed send ended so the delta is just what changed since.
+  var DEFAULTS = { apiBase: DEFAULT_API, token: '', autoUpload: true, uploadedAt: 0 };
+  var AUTO_UPLOAD_MS = 45000;
 
   // guid -> { guid, t (title), lat, lng, lv (-1 = not surveyed yet), team, hp, res, lk (links), seen }
   var store = { v: 1, portals: {} };
@@ -289,11 +291,23 @@ function wrapper(plugin_info) {
     };
     stats.total = Object.keys(store.portals).length;
     saveSoon();
+    scheduleAutoUpload();
+  }
+
+  // "enemy" is relative to the player logged in to IITC, so nothing in this plugin has to say which
+  // side the operator runs. No logged-in player: everything that is not neutral counts as theirs.
+  function ownTeamId() {
+    var id = teamId(window.PLAYER && window.PLAYER.team);
+    return id === 1 || id === 2 ? id : null;
   }
 
   function teamFilterMatch(team, faction) {
     if (!faction || faction === 'all') return true;
-    if (faction === 'enemy') return team === 1 || team === 3; // RES + Machina: anything that is not ours
+    if (faction === 'enemy') {
+      if (team === 0) return false;
+      var own = ownTeamId();
+      return own === null ? true : team !== own;
+    }
     return team === Number(faction);
   }
 
@@ -313,10 +327,16 @@ function wrapper(plugin_info) {
     return 2 * R * Math.asin(Math.sqrt(s));
   }
 
+  // Machina has no agent owner, so an ownerless Machina portal is complete, not missing detail.
+  function needsDetail(p) {
+    if (p.mods === undefined) return true;
+    return p.owner === undefined && p.team !== 3;
+  }
+
   // undefined = never opened (mods unknown); [] = opened, no mods; a list = the mods seen.
   function modFilterMatch(p, mod) {
     if (!mod || mod === 'any') return true;
-    if (mod === 'missing') return p.mods === undefined;
+    if (mod === 'missing') return needsDetail(p);
     if (mod === 'known') return p.mods !== undefined;
     if (mod === 'none') return p.mods !== undefined && p.mods.length === 0;
     var want = MOD_NAMES[mod];
@@ -598,7 +618,7 @@ function wrapper(plugin_info) {
   function nextUnknown() {
     var rows = filterRows(readFilters());
     for (var i = 0; i < rows.length; i++) {
-      if (rows[i].mods === undefined) {
+      if (needsDetail(rows[i])) {
         goGuid(rows[i].guid);
         return rows[i];
       }
@@ -613,7 +633,7 @@ function wrapper(plugin_info) {
     var rows = filterRows(readFilters());
     var out = [];
     for (var i = 0; i < rows.length && out.length < SCAN_MAX; i++) {
-      if (rows[i].mods === undefined) out.push(rows[i].guid);
+      if (needsDetail(rows[i])) out.push(rows[i].guid);
     }
     return out;
   }
@@ -695,8 +715,10 @@ function wrapper(plugin_info) {
   function readConfig() {
     var base = document.getElementById('ps-api');
     var token = document.getElementById('ps-token');
+    var auto = document.getElementById('ps-auto');
     if (base && base.value !== undefined) cfg.apiBase = String(base.value).trim();
     if (token && token.value !== undefined) cfg.token = String(token.value).trim();
+    if (auto && auto.checked !== undefined) cfg.autoUpload = !!auto.checked;
     saveCfg();
     return cfg;
   }
@@ -819,23 +841,33 @@ function wrapper(plugin_info) {
   // Manual upload: one press, no timer, no hook. Chunked because a surveyed town is a few thousand
   // rows and one giant body is a timeout waiting to happen. Uploads the whole store, not the filtered
   // view - the filters are for reading, and the server answers "who is L8 here" better than you do.
-  function upload() {
+  function upload(rows, source) {
     readConfig();
+    if (uploading) {
+      flash('Upload already running...');
+      return Promise.resolve(false);
+    }
     if (!/^https?:\/\//.test(cfg.apiBase)) {
-      flash('Set the relay endpoint first. Nothing is sent until it is filled.');
+      if (!source) flash('Set the relay endpoint first. Nothing is sent until it is filled.');
       return Promise.resolve(false);
     }
     if (!cfg.token) {
-      flash('Set the upload token first. Nothing is sent until it is filled.');
+      if (!source) flash('Set the upload token first. Nothing is sent until it is filled.');
       return Promise.resolve(false);
     }
     var all = [];
-    for (var guid in store.portals) all.push(store.portals[guid]);
+    if (rows) {
+      all = rows;
+    } else {
+      for (var g in store.portals) all.push(store.portals[g]);
+    }
     if (!all.length) {
-      flash('Nothing surveyed yet.');
+      if (!source) flash('Nothing surveyed yet.');
       return Promise.resolve(false);
     }
 
+    var startedAt = now();
+    uploading = true;
     var chunkSize = 500;
     var received = 0;
     var stored = 0;
@@ -849,6 +881,7 @@ function wrapper(plugin_info) {
         stats.uploaded = stored;
         stats.uploadRejected = received - stored;
         var msg =
+          (source ? source + ': ' : '') +
           received +
           ' row(s) sent, ' +
           stored +
@@ -858,6 +891,10 @@ function wrapper(plugin_info) {
         flash(msg);
         console.log('portal-survey: upload done - ' + msg);
         if (self.state) stats.total = all.length;
+        // only what changed after this send started stays dirty for the next automatic one
+        cfg.uploadedAt = startedAt;
+        saveCfg();
+        uploading = false;
         return Promise.resolve(true);
       }
       var start = pos;
@@ -897,10 +934,122 @@ function wrapper(plugin_info) {
 
     flash('Uploading ' + all.length + ' row(s)...');
     return step().catch(function (e) {
+      uploading = false;
       flash('Upload failed: ' + ((e && e.message) || e) + ' (nothing was deleted; press again to retry)');
       console.warn('portal-survey: upload failed - ' + ((e && e.message) || e));
       return false;
     });
+  }
+
+  //
+  // Automatic send: clicks keep writing detail into the local store, and after the clicking pauses
+  // the rows changed since the last completed send go to the relay on their own. Same POST endpoint
+  // and rules as the manual button (newer wins, nothing deleted), just the delta instead of the
+  // whole store. Disabled when there is no token; the checkbox in the dialog turns it off.
+  //
+  var uploading = false;
+  var autoTimer = null;
+
+  function autoUploadReady() {
+    return cfg.autoUpload !== false && !!cfg.token && /^https?:\/\//.test(cfg.apiBase || '');
+  }
+
+  function dirtyRows() {
+    var since = Number(cfg.uploadedAt) || 0;
+    var out = [];
+    for (var guid in store.portals) {
+      var p = store.portals[guid];
+      if (p.seen > since || (p.mseen || 0) > since) out.push(p);
+    }
+    return out;
+  }
+
+  function scheduleAutoUpload() {
+    if (!autoUploadReady()) return;
+    if (autoTimer) clearTimeout(autoTimer);
+    autoTimer = setTimeout(function () {
+      autoTimer = null;
+      if (!autoUploadReady() || uploading) return;
+      var rows = dirtyRows();
+      if (!rows.length) return;
+      say('auto-send: ' + rows.length + ' changed portal(s) to relay');
+      upload(rows, 'auto');
+    }, AUTO_UPLOAD_MS);
+  }
+
+  // Pull merges the relay's readings into the local store (the reverse of upload): mods/owner another
+  // operator already clicked arrive here without opening that portal again. Talks only to the relay.
+  function mergeRelay(rows) {
+    var updated = 0;
+    if (!rows) return 0;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var p = r && store.portals[r.guid];
+      if (!p) continue; // enrich rows this browser has seen; never invent a surveyed portal
+      if (r.mods === null || r.mods === undefined || !r.mods_seen_at) continue;
+      var mseen = Date.parse(r.mods_seen_at);
+      if (!isFinite(mseen) || (p.mseen && p.mseen >= mseen)) continue; // newer local reading wins
+      var mods = [];
+      for (var k = 0; k < r.mods.length; k++) {
+        var m = r.mods[k];
+        if (!m || !m.name) continue;
+        var entry = { n: String(m.name).slice(0, 64), r: String(m.rarity || '').slice(0, 32) };
+        if (m.owner) entry.o = String(m.owner).slice(0, 128);
+        mods.push(entry);
+      }
+      p.mods = mods;
+      if (r.owner) p.owner = String(r.owner).slice(0, 128);
+      p.mseen = mseen;
+      updated++;
+    }
+    return updated;
+  }
+
+  function pullFromRelay() {
+    readConfig();
+    if (!/^https?:\/\//.test(cfg.apiBase || '') || !cfg.token) {
+      say('pull: set the relay endpoint and token first');
+      return Promise.resolve(0);
+    }
+    var sel = [];
+    for (var guid in store.portals) sel.push(store.portals[guid]);
+    if (!sel.length) {
+      say('pull: nothing surveyed yet');
+      return Promise.resolve(0);
+    }
+    var s = 90, w = 180, n = -90, e = -180;
+    for (var i = 0; i < sel.length; i++) {
+      s = Math.min(s, sel[i].lat);
+      n = Math.max(n, sel[i].lat);
+      w = Math.min(w, sel[i].lng);
+      e = Math.max(e, sel[i].lng);
+    }
+    var url =
+      cfg.apiBase.replace(/\/+$/, '') +
+      '/v1/survey?south=' + s + '&west=' + w + '&north=' + n + '&east=' + e +
+      '&min_level=-1&faction=&limit=5000&max_age_hours=0&mods=';
+    say('pull: asking relay...');
+    return fetch(url, { headers: { 'x-ops-token': cfg.token } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (body) {
+        var updated = mergeRelay(body && body.portals);
+        if (updated) {
+          save();
+          paint();
+        }
+        var text =
+          'pull: ' + updated + ' portal(s) updated from relay' + (body && body.truncated ? ' (relay answer capped at 5000)' : '');
+        say(text);
+        console.log('portal-survey: ' + text);
+        return updated;
+      })
+      .catch(function (err) {
+        say('pull failed: ' + ((err && err.message) || err));
+        return 0;
+      });
   }
 
   /** The most common reason a row was dropped, with its count — not a list of everything. */
@@ -931,12 +1080,12 @@ function wrapper(plugin_info) {
       '<div style="display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:13px">' +
       '<label for="ps-min">Min level</label><input id="ps-min" type="number" min="0" max="8" value="8" style="width:70px">' +
       '<label for="ps-faction">Faction</label><select id="ps-faction">' +
-      '<option value="enemy">enemy (RES/MAC)</option><option value="all">all</option>' +
+      '<option value="enemy">enemy (not ours)</option><option value="all">all</option>' +
       '<option value="2">ENL</option><option value="1">RES</option></select>' +
       '<label for="ps-radius">Near (lat,lng,km)</label><input id="ps-radius" placeholder="-8.65,115.21,5" style="width:150px">' +
       '<label for="ps-mods">Mods</label><select id="ps-mods">' +
       '<option value="any">any</option>' +
-      '<option value="missing">not clicked yet (?)</option>' +
+      '<option value="missing">no detail yet (mods/owner ?)</option>' +
       '<option value="farming">farming (HS / MH / ITO)</option>' +
       '<option value="heat sink">Heat Sink</option>' +
       '<option value="multi-hack">Multi-hack</option>' +
@@ -953,6 +1102,12 @@ function wrapper(plugin_info) {
       '<label for="ps-token">Upload token</label><input id="ps-token" type="password" placeholder="ops token" style="width:220px" value="' +
       escapeHtml(cfg.token || '') +
       '">' +
+      '<label for="ps-auto">Auto-send</label>' +
+      '<label style="font-size:12px"><input id="ps-auto" type="checkbox"' +
+      (cfg.autoUpload !== false ? ' checked' : '') +
+      '> send changed portals to the relay after clicks go quiet (' +
+      AUTO_UPLOAD_MS / 1000 +
+      ' s)</label>' +
       '</div>' +
       '<p id="ps-upload-status" style="font-size:12px;margin:6px 0"></p>' +
       '<p style="font-size:12px;opacity:.7;margin:8px 0 4px">Zoom is ' +
@@ -960,11 +1115,12 @@ function wrapper(plugin_info) {
       '; below ' +
       MIN_ZOOM_HINT +
       ' intel sends no portal levels, so pan a surveyed area again zoomed in to fill them.</p>' +
-      '<p style="font-size:12px;margin:6px 0 0"><button id="ps-next">Next unclicked</button> ' +
+      '<p style="font-size:12px;margin:6px 0 0"><button id="ps-next">Next needing detail</button> ' +
       '<button id="ps-scan">Scan up to ' +
       SCAN_MAX +
       '</button> ' +
-      '<button id="ps-stop">Stop</button></p>' +
+      '<button id="ps-stop">Stop</button> ' +
+      '<button id="ps-pull">Pull from relay</button></p>' +
       '<p id="ps-scan-status" style="font-size:12px;margin:4px 0"></p>' +
       '<p id="ps-status" style="margin:6px 0;font-size:13px"></p>' +
       '<div id="ps-out" style="max-height:300px;overflow:auto;border-top:1px solid #ccc;padding-top:4px"></div>';
@@ -1003,6 +1159,13 @@ function wrapper(plugin_info) {
     // prefilled, so a fresh install only needs the token typed once.
     if (typeof $ === 'function') {
       $('#ps-api, #ps-token').on('change', readConfig);
+      $('#ps-auto').on('change', function () {
+        cfg.autoUpload = !!this.checked;
+        saveCfg();
+      });
+      $('#ps-pull').on('click', function () {
+        pullFromRelay();
+      });
       $('#ps-next').on('click', function () {
         nextUnknown();
       });
@@ -1099,6 +1262,13 @@ function wrapper(plugin_info) {
     thisPlugin.startScan = startScan;
     thisPlugin.stopScan = stopScan;
     thisPlugin.scanState = scanState;
+    thisPlugin.needsDetail = needsDetail;
+    thisPlugin.ownTeamId = ownTeamId;
+    thisPlugin.dirtyRows = dirtyRows;
+    thisPlugin.scheduleAutoUpload = scheduleAutoUpload;
+    thisPlugin.pullFromRelay = pullFromRelay;
+    thisPlugin.mergeRelay = mergeRelay;
+    thisPlugin.autoUploadReady = autoUploadReady;
     console.log('portal-survey: ready (v' + VERSION + ')');
   };
 

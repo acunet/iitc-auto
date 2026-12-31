@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: ISC
-// Copyright (c) 2026 Acunet — IITC Auto, a fork of IITC-CE (see NOTICE.md)
+// Copyright (c) 2026 IITC Auto contributors — a fork of IITC-CE (see NOTICE.md)
 
 /*
  * IITC Auto — Android Auto bridge

@@ -2,7 +2,7 @@
 // @id             iitc-plugin-ops-overlay
 // @name           IITC plugin: Ops Overlay
 // @category       Misc
-// @version        0.5.0
+// @version        0.5.1
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Draw what the ops backend knows onto the map: where the threat faction's XMP attacks reach, battle-beacon countdowns, and portals with recent tandem (bag-account) patterns.
 // @match          https://intel.ingress.com/*
@@ -18,7 +18,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.opsOverlay = function () {});
 
-  var VERSION = '0.5.0';
+  var VERSION = '0.5.1';
   var LS_KEY = 'plugin-ops-overlay-settings';
   var LAYER_NAME = 'Ops Overlay';
   var started = false;
@@ -100,7 +100,7 @@ function wrapper(plugin_info) {
   ];
 
   var SURVEY_FACTIONS = [
-    ['enemy', 'theirs (RES/MAC)'],
+    ['enemy', 'theirs (not ours)'],
     ['all', 'everyone'],
     ['enl', 'ENL'],
     ['res', 'RES'],
