@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.4.0
+// @version        0.5.0
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.4.0'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.5.0'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -181,9 +181,10 @@ function wrapper(plugin_info) {
         res: d.resCount === undefined ? (prev ? prev.res : 0) : d.resCount,
         lk: counts[guid] || 0,
         seen: t,
-        // a map refresh knows nothing about mods: keep what the last portal click recorded
+        // a map refresh knows nothing about mods or the owner: keep what the last portal click recorded
         mods: prev ? prev.mods : undefined,
         mseen: prev ? prev.mseen : undefined,
+        owner: prev ? prev.owner : undefined,
       };
     }
 
@@ -191,16 +192,19 @@ function wrapper(plugin_info) {
     saveSoon();
   }
 
-  // Mods only exist in portal detail - the response to the operator opening a portal. Map tiles never
-  // carry them, so this hook adds no request to intel: it reads what the click already fetched.
-  // Clicked-and-empty is `[]`; never opened stays undefined (the two must not be confused).
+  // Mods and the portal owner only exist in portal detail - the response to the operator opening a
+  // portal. Map tiles never carry them, so this hook adds no request to intel: it reads what the click
+  // already fetched. Clicked-and-empty is `[]`; never opened stays undefined (the two must not be
+  // confused). Each mod carries the agent who deployed it; `owner` is who holds the portal.
   function parseMods(details) {
     var out = [];
     var mods = (details && details.mods) || [];
     for (var i = 0; i < mods.length; i++) {
       var m = mods[i];
       if (!m || !m.name) continue;
-      out.push({ n: String(m.name).slice(0, 64), r: String(m.rarity || '').slice(0, 32) });
+      var entry = { n: String(m.name).slice(0, 64), r: String(m.rarity || '').slice(0, 32) };
+      if (m.owner) entry.o = String(m.owner).slice(0, 128);
+      out.push(entry);
     }
     return out;
   }
@@ -281,6 +285,7 @@ function wrapper(plugin_info) {
       seen: t,
       mods: parseMods(d),
       mseen: t,
+      owner: d.owner ? String(d.owner).slice(0, 128) : prev && prev.owner ? prev.owner : undefined,
     };
     stats.total = Object.keys(store.portals).length;
     saveSoon();
@@ -432,7 +437,7 @@ function wrapper(plugin_info) {
     var shown = rows.slice(0, 200);
     var html = ['<table style="font-size:12px;border-collapse:collapse;width:100%">'];
     html.push(
-      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th>HP</th><th>Res</th><th>Links</th><th style="text-align:left">Mods</th><th>Seen</th><th></th></tr>'
+      '<tr><th style="text-align:left">Portal</th><th>L</th><th>Team</th><th style="text-align:left">Owner</th><th>HP</th><th>Res</th><th>Links</th><th style="text-align:left">Mods</th><th>Seen</th><th></th></tr>'
     );
     for (var i = 0; i < shown.length; i++) {
       var p = shown[i];
@@ -443,6 +448,8 @@ function wrapper(plugin_info) {
           (p.lv < 0 ? '?' : p.lv) +
           '</td><td style="text-align:center">' +
           (TEAM_NAMES[p.team] || p.team) +
+          '</td><td style="text-align:left">' +
+          escapeHtml(p.owner || '?') +
           '</td><td style="text-align:center">' +
           (p.hp < 0 ? '?' : p.hp + '%') +
           '</td><td style="text-align:center">' +
@@ -769,8 +776,14 @@ function wrapper(plugin_info) {
       lat: lat,
       lng: lng,
       seen_at: seen.toISOString(),
-      mods: p.mods ? p.mods.map(function (m) { return { name: m.n, rarity: m.r }; }) : null,
+      mods: p.mods
+        ? p.mods.map(function (m) {
+            return { name: m.n, rarity: m.r, owner: m.o ? String(m.o).slice(0, 128) : null };
+          })
+        : null,
       mods_seen_at: p.mods && p.mseen ? new Date(p.mseen).toISOString() : null,
+      // owner comes from the same detail response as mods: no detail timestamp, no owner
+      owner: p.owner && p.mseen ? String(p.owner).slice(0, 128) : null,
     };
   }
 
