@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-sense
 // @name           IITC plugin: Portal Sense
 // @category       Misc
-// @version        0.1.0
+// @version        0.1.1
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Nearby surveyed portals from the ops relay: sorts P8 around your location by distance with a bearing arrow and a walking-directions link. Read-only, adds no requests to intel.
 // @match          https://intel.ingress.com/*
@@ -18,12 +18,13 @@
 //
 // shortcut: distances are straight-line (haversine), not road routing; the Maps link covers walking
 // directions. Upgrade to a routing service only if turn-by-turn inside IITC is ever wanted.
+// Mod icons: le-jeu/ingress-items (CC BY-NC 4.0), served by the ops dashboard at /dashboard/mod-icons/.
 
 function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSense = function () {});
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.1.1';
   var LS = 'plugin-portal-sense-settings';
   var SURVEY_LS = 'plugin-portal-survey-settings'; // endpoint/token typed once in Portal Survey are reused
   var DEFAULT_API = 'https://overwatch.web.id';
@@ -41,6 +42,29 @@ function wrapper(plugin_info) {
     'ito+': ['ito en transmuter (+)'],
     'ito-': ['ito en transmuter (-)'],
   };
+  var ICON_BASE = 'https://overwatch.web.id/dashboard/mod-icons/';
+  var MOD_SLUGS = {
+    'portal shield': 'portal_shield',
+    'aegis shield': 'aegis_shield',
+    'heat sink': 'heat_sink',
+    'multi-hack': 'multi_hack',
+    'multi hack': 'multi_hack',
+    turret: 'turret',
+    'force amp': 'force_amp',
+    'link amp': 'link_amp',
+    'softbank ultra link': 'softbank_ultra_link',
+    'ito en transmuter (+)': 'ito_en_transmuter_plus',
+    'ito en transmuter (-)': 'ito_en_transmuter_minus',
+  };
+  var MOD_ICON_KEYS = {};
+  ('portal_shield_common portal_shield_rare portal_shield_very_rare aegis_shield_very_rare ' +
+    'heat_sink_common heat_sink_rare heat_sink_very_rare multi_hack_common multi_hack_rare ' +
+    'multi_hack_very_rare turret_rare force_amp_rare link_amp_rare link_amp_very_rare ' +
+    'softbank_ultra_link_very_rare ito_en_transmuter_plus_very_rare ito_en_transmuter_minus_very_rare')
+    .split(' ')
+    .forEach(function (k) {
+      MOD_ICON_KEYS[k] = true;
+    });
 
   var cfg = Object.assign({}, DEFAULTS);
   var pos = null; // device position; null = use the map centre
@@ -100,17 +124,50 @@ function wrapper(plugin_info) {
       .replace(/^multi hack$/, 'multi-hack');
   }
 
-  function modsLabel(mods) {
+  function modLabel(m) {
+    var raw = String((m && m.name) || '');
+    var name =
+      raw.indexOf('_') !== -1 || raw === raw.toUpperCase()
+        ? raw
+            .toLowerCase()
+            .replace(/_/g, ' ')
+            .replace(/\b\w/g, function (c) {
+              return c.toUpperCase();
+            })
+        : raw;
+    var r = String((m && m.rarity) || '').trim().toUpperCase().replace(/ /g, '_');
+    var short = r === 'COMMON' ? 'C' : r === 'RARE' ? 'R' : r === 'VERY_RARE' ? 'VR' : '';
+    return short ? short + ' ' + name : name;
+  }
+
+  /** Icon key for a mod, or null when the set has no icon for that type/rarity (then the label shows). */
+  function modIconKey(m) {
+    var name = String((m && m.name) || '').trim().toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ');
+    var slug = MOD_SLUGS[name];
+    if (!slug) return null;
+    var key = slug + '_' + String((m && m.rarity) || '').trim().toLowerCase().replace(/\s+/g, '_');
+    return MOD_ICON_KEYS[key] ? key : null;
+  }
+
+  function modsHtml(mods) {
     if (mods === null || mods === undefined) return '?';
     if (!mods.length) return 'none';
     var out = [];
     for (var i = 0; i < mods.length; i++) {
       var m = mods[i] || {};
-      var r = String(m.rarity || '').toUpperCase().replace(/ /g, '_');
-      var short = r === 'COMMON' ? 'C' : r === 'RARE' ? 'R' : r === 'VERY_RARE' ? 'VR' : '';
-      out.push((short ? short + ' ' : '') + String(m.name || ''));
+      var label = modLabel(m);
+      var tip = m.owner ? label + ' · ' + m.owner : label;
+      var key = modIconKey(m);
+      if (key) {
+        out.push(
+          '<img src="' + ICON_BASE + key + '.svg" alt="' + escapeHtml(label) + '" title="' + escapeHtml(tip) +
+            '" style="width:18px;height:18px;vertical-align:middle;margin-right:2px" loading="lazy">'
+        );
+      } else {
+        out.push('<span title="' + escapeHtml(tip) + '" style="font-size:11px">' + escapeHtml(label) + '</span>');
+      }
     }
-    return out.join(', ');
+    return out.join('');
   }
 
   function escapeHtml(s) {
@@ -355,7 +412,7 @@ function wrapper(plugin_info) {
           '</td><td style="text-align:center">' +
           (r.level < 0 ? '?' : r.level) +
           '</td><td style="text-align:left;max-width:160px">' +
-          escapeHtml(modsLabel(r.mods)) +
+          modsHtml(r.mods) +
           '</td><td style="text-align:left">' +
           escapeHtml(r.owner || '?') +
           '</td><td style="white-space:nowrap"><button class="pnsense-go" data-guid="' +
@@ -393,7 +450,7 @@ function wrapper(plugin_info) {
     return (
       '<b>' + escapeHtml(r.name) + '</b><br>' +
       fmtDist(r.distKm) + ' ' + r.arrow + ' · ' + (TEAM[r.team] || r.team) + ' P' + r.level + '<br>' +
-      'Mods: ' + escapeHtml(modsLabel(r.mods)) + '<br>' +
+      'Mods: ' + modsHtml(r.mods) + '<br>' +
       'Owner: ' + escapeHtml(r.owner || '?') + '<br>' +
       '<a href="' + mapsUrl(r) + '" target="_blank" rel="noreferrer">Maps (walking)</a>'
     );
@@ -557,6 +614,8 @@ function wrapper(plugin_info) {
   thisPlugin.bboxFor = bboxFor;
   thisPlugin.fmtDist = fmtDist;
   thisPlugin.mapsUrl = mapsUrl;
+  thisPlugin.modsHtml = modsHtml;
+  thisPlugin.modIconKey = modIconKey;
   thisPlugin.VERSION = VERSION;
 
   var setup = thisPlugin.setup;
