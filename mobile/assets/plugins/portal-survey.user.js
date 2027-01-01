@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-survey
 // @name           IITC plugin: Portal Survey
 // @category       Misc
-// @version        0.5.2
+// @version        0.5.3
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Index the P6+ portals your map has shown you (level, team, health, links) and answer the ops questions: which L8 exist, whose they are, which portals carry the most links. Optional manual upload to the ops backend.
 // @match          https://intel.ingress.com/*
@@ -24,7 +24,7 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSurvey = function () {});
 
-  var VERSION = '0.5.2'; // must equal @version: the dialog title is how an operator checks for cache
+  var VERSION = '0.5.3'; // must equal @version: the dialog title is how an operator checks for cache
   var LS_KEY = 'plugin-portal-survey-store';
   var SAVE_EVERY_MS = 60000; // the map refreshes every pan; a save per pan would rewrite megabytes
   var MIN_ZOOM_HINT = 15; // below this intel normally sends placeholders, so warn instead of pretending
@@ -294,20 +294,9 @@ function wrapper(plugin_info) {
     scheduleAutoUpload();
   }
 
-  // "enemy" is relative to the player logged in to IITC, so nothing in this plugin has to say which
-  // side the operator runs. No logged-in player: everything that is not neutral counts as theirs.
-  function ownTeamId() {
-    var id = teamId(window.PLAYER && window.PLAYER.team);
-    return id === 1 || id === 2 ? id : null;
-  }
-
+  // Explicit factions only: no relative "ours / theirs" option, so the plugin never implies a side.
   function teamFilterMatch(team, faction) {
     if (!faction || faction === 'all') return true;
-    if (faction === 'enemy') {
-      if (team === 0) return false;
-      var own = ownTeamId();
-      return own === null ? true : team !== own;
-    }
     return team === Number(faction);
   }
 
@@ -1080,7 +1069,7 @@ function wrapper(plugin_info) {
       '<div style="display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;font-size:13px">' +
       '<label for="ps-min">Min level</label><input id="ps-min" type="number" min="0" max="8" value="8" style="width:70px">' +
       '<label for="ps-faction">Faction</label><select id="ps-faction">' +
-      '<option value="enemy">enemy (not ours)</option><option value="all">all</option>' +
+      '<option value="all">all</option>' +
       '<option value="2">ENL</option><option value="1">RES</option></select>' +
       '<label for="ps-radius">Near (lat,lng,km)</label><input id="ps-radius" placeholder="-8.65,115.21,5" style="width:150px">' +
       '<label for="ps-mods">Mods</label><select id="ps-mods">' +
@@ -1263,7 +1252,6 @@ function wrapper(plugin_info) {
     thisPlugin.stopScan = stopScan;
     thisPlugin.scanState = scanState;
     thisPlugin.needsDetail = needsDetail;
-    thisPlugin.ownTeamId = ownTeamId;
     thisPlugin.dirtyRows = dirtyRows;
     thisPlugin.scheduleAutoUpload = scheduleAutoUpload;
     thisPlugin.pullFromRelay = pullFromRelay;
