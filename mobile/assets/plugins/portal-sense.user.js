@@ -2,7 +2,7 @@
 // @id             iitc-plugin-portal-sense
 // @name           IITC plugin: Portal Sense
 // @category       Misc
-// @version        0.1.1
+// @version        0.1.2
 // @namespace      https://overwatch.web.id/plugins/
 // @description    Nearby surveyed portals from the ops relay: sorts P8 around your location by distance with a bearing arrow and a walking-directions link. Read-only, adds no requests to intel.
 // @match          https://intel.ingress.com/*
@@ -24,8 +24,10 @@ function wrapper(plugin_info) {
   if (typeof window.plugin !== 'function') window.plugin = function () {};
   var thisPlugin = (window.plugin.portalSense = function () {});
 
-  var VERSION = '0.1.1';
+  var VERSION = '0.1.2';
   var LS = 'plugin-portal-sense-settings';
+  var LS_CACHE = 'plugin-portal-sense-cache'; // last relay answer, so a reopen paints instantly
+  var CACHE_TTL_MS = 900000;
   var SURVEY_LS = 'plugin-portal-survey-settings'; // endpoint/token typed once in Portal Survey are reused
   var DEFAULT_API = 'https://overwatch.web.id';
   var DEFAULTS = { apiBase: DEFAULT_API, token: '', minLevel: 8, faction: '', mods: '', radiusKm: 3 };
@@ -203,6 +205,31 @@ function wrapper(plugin_info) {
     }
   }
 
+  function loadCache() {
+    try {
+      var raw = window.localStorage.getItem(LS_CACHE);
+      if (!raw) return;
+      var c = JSON.parse(raw);
+      if (!c || !Array.isArray(c.rows) || !c.at || now() - c.at > CACHE_TTL_MS) return;
+      rows = c.rows;
+      lastFetchAt = c.at;
+      lastFetchPos = c.pos && isFinite(c.pos.lat) && isFinite(c.pos.lng) ? { lat: c.pos.lat, lng: c.pos.lng } : null;
+    } catch (e) {
+      /* a corrupt cache is simply ignored */
+    }
+  }
+
+  function saveCache() {
+    try {
+      window.localStorage.setItem(
+        LS_CACHE,
+        JSON.stringify({ at: lastFetchAt, pos: lastFetchPos, rows: rows.slice(0, 30) })
+      );
+    } catch (e) {
+      /* cache is a convenience; never let it break the panel */
+    }
+  }
+
   function readConfig() {
     var get = function (id) {
       var el = document.getElementById(id);
@@ -312,6 +339,7 @@ function wrapper(plugin_info) {
       say('No token yet: fill it below (or once in Portal Survey).');
       return Promise.resolve(false);
     }
+    if (typeof document !== 'undefined' && document.hidden) return Promise.resolve(false); // background tab
     if (tooSoon(p, force)) return Promise.resolve(false);
     var seq = ++fetchSeq;
     say('asking relay...');
@@ -325,6 +353,7 @@ function wrapper(plugin_info) {
         rows = applyRows(body && body.portals, p);
         lastFetchAt = now();
         lastFetchPos = { lat: p.lat, lng: p.lng };
+        saveCache();
         drawLayer();
         paint();
         scheduleNext();
@@ -357,7 +386,7 @@ function wrapper(plugin_info) {
           posSource = 'map centre (GPS denied)';
           refresh(true);
         },
-        { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 }
+        { enableHighAccuracy: true, maximumAge: 30000, timeout: 20000 }
       );
     } catch (e) {
       pos = null;
@@ -563,6 +592,7 @@ function wrapper(plugin_info) {
     if (started) return;
     started = true;
     load();
+    loadCache();
     ensureLayer();
 
     if (window.IITC && IITC.toolbox) {
@@ -594,6 +624,11 @@ function wrapper(plugin_info) {
     }
 
     locate();
+    if (document && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) refresh(false); // catch up once the phone comes back to the map
+      });
+    }
     // open the panel once the map is up, so an operator sees the nearest row without hunting menus
     setTimeout(openPanel, 900);
   };
@@ -615,6 +650,8 @@ function wrapper(plugin_info) {
   thisPlugin.fmtDist = fmtDist;
   thisPlugin.mapsUrl = mapsUrl;
   thisPlugin.modsHtml = modsHtml;
+  thisPlugin.loadCache = loadCache;
+  thisPlugin.saveCache = saveCache;
   thisPlugin.modIconKey = modIconKey;
   thisPlugin.VERSION = VERSION;
 
